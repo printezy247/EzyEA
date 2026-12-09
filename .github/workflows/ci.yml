@@ -82,9 +82,13 @@ jobs:
           key: metatrader-${{ runner.os }}-v1
 
       - name: Compile every .mq5 with the real MetaQuotes MetaEditor
+        # XDG_RUNTIME_DIR must be set or wineboot hangs until its 300s
+        # timeout kills the toolchain setup (seen on GitHub runners).
         run: |
           set -e
+          mkdir -p /tmp/xdg
           docker run --rm \
+            -e XDG_RUNTIME_DIR=/tmp/xdg \
             -v "$GITHUB_WORKSPACE":/src -w /src \
             -v ezy-mt-cache:/cache \
             psyb0t/mql-compiler:latest --text --werror .
