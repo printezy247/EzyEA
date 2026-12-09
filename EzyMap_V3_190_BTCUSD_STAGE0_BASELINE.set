@@ -1,0 +1,42 @@
+; EzyMap Scalp Mastery V3.190 BTCUSD - EzyMap_V3_190_STAGE0_BASELINE.set
+; STAGE 0 - CONTROL. Every V3.190 feature OFF. Reproduces the V3.176
+; exit/entry behaviour this build descends from. Run this first; it is the
+; baseline every other stage is measured against.
+;
+; Only the V3.190 S01-S05 inputs are listed. Every other input keeps the
+; value already in your terminal, so load this ON TOP of your working set.
+; InpATRTimeframe=5 is PERIOD_M5.
+;
+InpTrailArmPips=25.0
+InpTrailInitialDistancePips=40.0
+InpTrailTightenAtPips=999.0
+InpTrailTightDistancePips=25.0
+InpUseBreakevenLock=false
+InpBreakevenLockAtPips=30.0
+InpBreakevenLockOffsetPips=5.0
+InpUsePartialTakeProfit=false
+InpPartialTPPips=45.0
+InpPartialTPPercent=55.0
+InpBreakevenAfterPartial=true
+InpUseATRGeometry=false
+InpATRPeriod=14
+InpATRTimeframe=5
+InpATRStopMultiplier=1.6
+InpATRTrailMultiplier=0.55
+InpATRArmMultiplier=0.35
+InpATRStopFloorPips=55.0
+InpATRStopCeilingPips=260.0
+InpATRTrailFloorPips=15.0
+InpRequireTouchConfirmation=false
+InpTouchConfirmMode=0
+InpTouchStallSeconds=3
+InpTouchStallMaxExtendPips=5.0
+InpTouchConfirmTimeoutSec=60
+InpScaleInOnConfirmation=false
+InpInitialLayerCount=1
+InpScaleInTriggerATRMult=0.4
+InpMaxScaleInLayers=2
+InpBTCHighVolatilityGuard=false
+InpBTCMaxATRPercent=6.0
+InpBTCMinConfirmationBars=1
+InpBTCUseSessionFilter=false
