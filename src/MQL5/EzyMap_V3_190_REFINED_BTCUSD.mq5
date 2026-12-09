@@ -822,6 +822,14 @@ input double InpPeakProfitGivebackPct          = 30.0;
 input bool   InpWriteCSVReport                 = true;
 input string InpCSVReportPrefix                = "EzyMap_Scalp_Mastery_V3_190_Refined_Report";
 
+//------------------------- V3.190 R&D tooling (observability) -------
+// Structured JSONL event log. When ON, every Log() call is mirrored to a
+// JSONL file in Common\Files with a UTC timestamp, symbol, magic and event
+// code. Default OFF = V3.190 behaviour byte-for-byte. Turn ON for R&D runs
+// so an analyzer / AI agent can inspect the run without touching MT5.
+input bool   InpEzyJsonEventLog                = false;
+input string InpEzyJsonEventLogPrefix          = "EzyMap_V3_190_BTCUSD_Events";
+
 // Live/tester Journal performance reporting. Reconstructed from broker history
 // for this symbol and magic number, so the figures survive EA/chart restarts.
 // "total trades" means fully closed position campaigns; breakeven trades are
@@ -7122,10 +7130,102 @@ datetime g_signalStarted=0;
 bool     g_hadFill=false;
 
 //---------------------------- Utilities -----------------------------
+//------------------------- R&D structured event log ------------------
+// Every Log() call is mirrored to a JSONL file so an analyzer can read a run
+// without MT5. OFF by default; no effect on strategy behaviour when off.
+string g_ezyJsonLogFile="";
+int    g_ezyJsonLogHandle=INVALID_HANDLE;
+
+string EzyJsonEscape(string s)
+{
+   string out="";
+   for(int i=0;i<StringLen(s);i++)
+   {
+      ushort c=StringGetCharacter(s,i);
+      if(c=='"')        out+="\\\"";
+      else if(c=='\\') out+="\\\\";
+      else if(c=='\n') out+="\\n";
+      else if(c=='\r') out+="\\r";
+      else if(c=='\t') out+="\\t";
+      else if(c<32)     out+=StringFormat("\\u%04x",(int)c);
+      else              out+=ShortToString(c);
+   }
+   return out;
+}
+
+string EzyUtcIso8601(datetime t)
+{
+   MqlDateTime dt;
+   TimeToStruct(t,dt);
+   return StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ",
+                       dt.year,dt.mon,dt.day,dt.hour,dt.min,dt.sec);
+}
+
+// Stable event code derived from the message prefix. Keeps the JSONL schema
+// fixed even when log text is reworded.
+string EzyEventCode(string msg)
+{
+   if(StringFind(msg,"HIGH-VOL BLOCK")>=0)   return "GUARD_HIGH_VOL_BLOCK";
+   if(StringFind(msg,"SESSION BLOCK")>=0)    return "GUARD_SESSION_BLOCK";
+   if(StringFind(msg,"TIMEOUT FALLBACK")>=0) return "S4_TIMEOUT_FALLBACK";
+   if(StringFind(msg,"S4 CONFIRMED")>=0)     return "S4_CONFIRMED";
+   if(StringFind(msg,"S4 CONFIRMATION")>=0)  return "S4_PENDING";
+   if(StringFind(msg,"SCALE-IN")>=0)          return "SCALE_IN";
+   if(StringFind(msg,"RECONCILIATION")>=0)    return "RECONCILE";
+   if(StringFind(msg,"PARTIAL")>=0)           return "PARTIAL_TP";
+   if(StringFind(msg,"CAP BLOCK")>=0)         return "RISK_CAP_BLOCK";
+   if(StringFind(msg,"BLOCK")>=0)             return "BLOCK";
+   if(StringFind(msg,"READY")>=0)             return "READY";
+   if(StringFind(msg,"ENTRY")>=0)             return "ENTRY";
+   if(StringFind(msg,"CLOSE")>=0)             return "CLOSE";
+   return "INFO";
+}
+
+void InitEzyJsonEventLog()
+{
+   g_ezyJsonLogHandle=INVALID_HANDLE;
+   if(!InpEzyJsonEventLog)
+      return;
+   MqlDateTime dt; TimeToStruct(TimeCurrent(),dt);
+   g_ezyJsonLogFile=InpEzyJsonEventLogPrefix+"_"+_Symbol+
+      StringFormat("_%04d%02d%02d_%02d%02d%02d.jsonl",
+                   dt.year,dt.mon,dt.day,dt.hour,dt.min,dt.sec);
+   g_ezyJsonLogHandle=FileOpen(g_ezyJsonLogFile,
+      FILE_WRITE|FILE_TXT|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+   if(g_ezyJsonLogHandle==INVALID_HANDLE)
+      Print("EzyMap R&D: could not open JSONL event log. Error=",
+            IntegerToString(GetLastError()));
+   else
+      Print("EzyMap R&D: JSONL event log -> ",g_ezyJsonLogFile);
+}
+
+void CloseEzyJsonEventLog()
+{
+   if(g_ezyJsonLogHandle==INVALID_HANDLE)
+      return;
+   FileFlush(g_ezyJsonLogHandle);
+   FileClose(g_ezyJsonLogHandle);
+   g_ezyJsonLogHandle=INVALID_HANDLE;
+}
+
+void WriteEzyEvent(string msg)
+{
+   if(g_ezyJsonLogHandle==INVALID_HANDLE)
+      return;
+   string line=
+      "{\"ts\":\""+EzyUtcIso8601(TimeCurrent())+"\""+
+      ",\"symbol\":\""+EzyJsonEscape(_Symbol)+"\""+
+      ",\"magic\":"+IntegerToString((long)InpMagicNumber)+
+      ",\"code\":\""+EzyEventCode(msg)+"\""+
+      ",\"msg\":\""+EzyJsonEscape(msg)+"\"}";
+   FileWrite(g_ezyJsonLogHandle,line);
+}
+
 void Log(string msg)
 {
    if(InpPrintExecutionLog)
       Print("EzyMap P2: ",msg);
+   WriteEzyEvent(msg);
 }
 
 string SafeSymbolKey()
@@ -13147,6 +13247,7 @@ void ReconcileExecutionState(BridgeSignal &s,bool bridgeAvailable)
 //--------------------------- MT5 EA events ---------------------------
 int OnInit()
 {
+   InitEzyJsonEventLog();
    g_accountUnitDivisor=ResolveAccountUnitDivisor();
    g_pipSize=StrategyPipSize();
 
@@ -13785,6 +13886,7 @@ void OnDeinit(const int reason)
    ClearHistoricalMarkers();
    ObjectsDeleteAll(0,PREFIX);
    ChartRedraw(0);
+   CloseEzyJsonEventLog();
 }
 
 void OnTimer()
