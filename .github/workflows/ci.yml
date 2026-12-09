@@ -99,3 +99,18 @@ jobs:
               print(f"FAILED: {bad} problem(s)"); sys.exit(1)
           print("all .set files OK")
           PY
+
+  compile:
+    name: Compile MQL5 (MetaEditor)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile every .mq5 with the real MetaEditor
+        uses: fx31337/mql-compile-action@v2
+        with:
+          path: .
+          include: .
+          init-platform: true   # fetches the standard library (Trade/Trade.mqh etc.)
+          ignore-warnings: true # legacy repo files may warn; errors still fail the job
+          verbose: true
