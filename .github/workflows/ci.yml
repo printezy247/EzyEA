@@ -89,11 +89,12 @@ jobs:
           # GitHub's hosted-runner Docker seccomp profile blocks syscalls
           # wineboot needs, so it hangs until its 300s timeout. Relax it and
           # give Wine a real shm segment.
+          mkdir -p /tmp/out && chmod 777 /tmp/out
           docker run --rm \
             --security-opt seccomp=unconfined \
             --ipc=host --shm-size=512m \
             -e XDG_RUNTIME_DIR=/tmp \
             -v "$GITHUB_WORKSPACE":/src \
-            -v /tmp/out:/tmp/out -w /tmp/out \
+            -v /tmp/out:/tmp/out \
             psyb0t/mql-compiler:latest --text --werror \
             /src/EzyMap_V3_190_REFINED_BTCUSD.mq5
