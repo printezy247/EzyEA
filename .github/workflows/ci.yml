@@ -93,7 +93,7 @@ jobs:
             --security-opt seccomp=unconfined \
             --ipc=host --shm-size=512m \
             -e XDG_RUNTIME_DIR=/tmp \
-            -v "$GITHUB_WORKSPACE":/src -w /src \
-            -v ezy-mt-cache:/cache \
+            -v "$GITHUB_WORKSPACE":/src \
+            -v /tmp/out:/tmp/out -w /tmp/out \
             psyb0t/mql-compiler:latest --text --werror \
-            EzyMap_V3_190_REFINED_BTCUSD.mq5
+            /src/EzyMap_V3_190_REFINED_BTCUSD.mq5
