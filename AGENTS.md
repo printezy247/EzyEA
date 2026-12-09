@@ -148,7 +148,7 @@ From `docs/RND_FINDINGS.md` (13 repos reviewed):
 
 ## 8. CI gate (`act` required before push)
 
-- `.github/workflows/ci.yml` runs: structural brace check → real MetaEditor compile → review gate (`--no-input`, continue-on-error) → artifact upload.
+- `.github/workflows/ci.yml` runs: structural brace check → real MetaEditor compile → review gate (`--no-input`, continue-on-error) → best-effort headless backtest (`backtest_runner.py`, degrades if no MT5 terminal) → artifact upload.
 - Before pushing: `act -W .github/workflows/ci.yml` must pass locally.
 - Never push directly to `main` without a PR; squash-merge; delete feature branch.
 

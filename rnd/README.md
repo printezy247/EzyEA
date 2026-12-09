@@ -56,6 +56,7 @@ stage, tags, broker/account/server.
 | `tools/backtest_runner.py` | Headless MT5 Strategy Tester automation under Wine |
 | `tools/parameter_sweep.py` | Freqtrade-style hyperopt over EA input grids |
 | `server/webhook_receiver.py` | Zero-dep HTTP webhook for MT5 EAs via WebRequest() |
+| `server/webhook_receiver_fastapi.py` | FastAPI/OpenAPI variant (`pip install fastapi uvicorn`) |
 | `tests/self_check.py` | Synthetic-data self-check → PASS |
 
 ---
