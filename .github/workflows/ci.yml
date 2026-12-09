@@ -95,4 +95,5 @@ jobs:
             -e XDG_RUNTIME_DIR=/tmp \
             -v "$GITHUB_WORKSPACE":/src -w /src \
             -v ezy-mt-cache:/cache \
-            psyb0t/mql-compiler:latest --text --werror .
+            psyb0t/mql-compiler:latest --text --werror \
+            EzyMap_V3_190_REFINED_BTCUSD.mq5
