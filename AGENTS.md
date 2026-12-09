@@ -1,0 +1,168 @@
+# AGENTS.md — EzyEA Autonomous Agent Operating Manual
+
+**Purpose:** This file lets any AI agent work on this project autonomously — no need to ask the user about trading skills, MCP servers, EA structure, or which repos were researched. Read this file first; it contains all context.
+
+---
+
+## 1. Project identity
+
+- **Repo:** `EzyEA` — MT5 EzyMap EA family + R&D observability tooling.
+- **Working branch:** `main` (default). No open PRs unless actively working.
+- **Primary EA (refined & CI-verified):** `src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5`
+- **CI:** `.github/workflows/ci.yml` compiles every `.mq5` with real MetaEditor (Wine, `psyb0t/mql-compiler`).
+- **Git policy (adopted):**
+  1. Commit after every review / fix / build unless asked otherwise.
+  2. Verify locally with `act` before pushing — `act` is the gate; skip remote `gh`/CI checks.
+  3. Squash merge all PRs.
+  4. Delete all feature branches back to `main` after merge.
+  5. Report completion with the refined file list.
+
+---
+
+## 2. Repository layout
+
+```
+/src/MQL5/              — MQL5 EA source files (.mq5), compiles to .ex5 next to source
+/rnd/                   — R&D observability tooling (Python 3 stdlib only)
+  tools/                — CLI tools (see section 4)
+  schema/               — Data contracts any EA can emit
+  tests/                — self_check.py (stdlib asserts, no framework)
+  README.md             — R&D tooling usage docs
+/docs/                  — RND_FINDINGS.md (13 researched repos verdicts)
+/.github/workflows/ci.yml
+```
+
+---
+
+## 3. What already exists (do not re-invent)
+
+| Capability | File | Status |
+|---|---|---|
+| Real MetaEditor compile + structural brace check | `.github/workflows/ci.yml` | Done |
+| JSONL event log in EA (default OFF) | `src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5` | Done (`InpEzyJsonEventLog`, `InpEzyJsonEventLogPrefix`) |
+| Offline analyzer + self-contained HTML dashboard | `rnd/tools/analyze.py` | Done (any EA CSV + JSONL → `dashboard.html` + `summary.json`) |
+| MT5 HTML/XML report ingestion | `rnd/tools/ingest_mt5.py` | Done |
+| SHA-256 forward-chained audit log | `rnd/tools/audit.py` | Done (`append` / `verify`) |
+| Optional live MT5 monitor (PyMtApi5, read-only) | `rnd/tools/live_monitor.py` | Done (exits code 3 without client) |
+| Post-build review gate | `rnd/tools/review_gate.py` | Done (human y/n review; CI non-blocking) |
+| Generic EA event schema | `rnd/schema/EA_EVENT_SCHEMA.md` | Done |
+| Synthetic self-check | `rnd/tests/self_check.py` | Done (PASS) |
+
+---
+
+## 4. R&D tool CLI reference (stdlib only, no `pip install` unless noted)
+
+### `python3 rnd/tools/analyze.py`
+Build a dashboard for ANY refined EA.
+```
+--csv      report.csv [...]
+--events   events.jsonl [...]
+--normalized stage0.json stage1.json [...]
+--out      rnd/out
+--title    "My EA v2 — BTCUSD"   (page title)
+--ea-name  "MyEA v2"             (summary header)
+```
+Outputs `rnd/out/dashboard.html` (open in browser) + `rnd/out/summary.json`.
+
+### `python3 rnd/tools/ingest_mt5.py`
+```
+report.html|report.csv|report.xml -o stage0.json
+```
+MT5 Strategy Tester HTML/XML → normalized JSON for `analyze.py --normalized`.
+
+### `python3 rnd/tools/review_gate.py`
+```
+--csv ... --events ... --out rnd/out --ea-name "MyEA" --prompt "Review this build?"
+```
+Prints metrics, pauses for `y/n`. CI: add `--no-input` (prints summary, exits 1, never blocks). Never blocks a build — use `continue-on-error: true` + artifact upload.
+
+### `python3 rnd/tools/audit.py`
+```
+append --in events.jsonl --out chain.jsonl
+verify --in chain.jsonl
+```
+Tamper-evident SHA-256 forward chain.
+
+### `python3 rnd/tools/live_monitor.py`
+```
+--host 127.0.0.1 --port 8228 --symbol BTCUSD --magic 2475176 --out live.jsonl
+```
+Read-only PyMtApi5 stream from local MT5 terminal (MtApi5 expert on chart). Exits code 3 without client.
+
+### `python3 rnd/tests/self_check.py`
+```
+python3 rnd/tests/self_check.py   # must print: rnd self-check: PASS
+```
+
+---
+
+## 5. Data contracts (any MT5 EA can emit these)
+
+### Event schema (`rnd/schema/EA_EVENT_SCHEMA.md`) — one JSONL line per event
+```json
+{"ts":"2026-01-15T08:30:00Z","symbol":"BTCUSD","magic":2475176,"code":"ENTRY","msg":"ticket=12345 buy 0.10 @ 67120.50"}
+```
+Stable codes: `READY`, `ENTRY`, `CLOSE`, `PARTIAL_TP`, `SCALE_IN`, `TRAIL_ARM`, `BE_LOCK`, `GUARD_*`, `RECONCILE`, `INFO`. Codes starting with `GUARD_` auto-counted as guard blocks.
+
+### Trade schema (output of `ingest_mt5.py` / input to `analyze.py`)
+```json
+{"id":"123","direction":"BUY","pnl":45.50,"lots":0.10,"capture":45.0,"summary":{}}
+```
+
+---
+
+## 6. How to add a new EA refinement (agent checklist)
+
+1. Create `src/MQL5/<EA_NAME>.mq5` (or copy/refine an existing one).
+2. Add event-logging inputs: `InpEzyJsonEventLog=true`, `InpEzyJsonEventLogPrefix="<EA_NAME>"`.
+3. Emit events per `rnd/schema/EA_EVENT_SCHEMA.md` on every `Log()` / trade lifecycle.
+4. Run in MT5 Strategy Tester → export CSV report + HTML report + JSONL event log.
+5. `python3 rnd/tools/ingest_mt5.py Report.html -o rnd/out/stage0.json`
+6. `python3 rnd/tools/analyze.py --csv report.csv --events events.jsonl --out rnd/out --title "<EA> — <Symbol>" --ea-name "<EA>"`
+7. Open `rnd/out/dashboard.html`; review metrics (win rate, PF, expectancy, max DD, sample gate).
+8. `python3 rnd/tools/review_gate.py --csv ... --events ... --out rnd/out --ea-name "<EA>"` → confirm `y`.
+9. `python3 rnd/tests/self_check.py` → PASS.
+10. Commit on a feature branch, squash-merge to `main`, delete branch.
+
+---
+
+## 7. Researched repos — adopted patterns (do not copy proprietary code)
+
+From `docs/RND_FINDINGS.md` (13 repos reviewed):
+
+| # | Repo | Pattern adopted | How it's used here |
+|---|---|---|---|
+| 1 | mnemox-ai/tradememory-protocol | SHA-256 chained audit trail, outcome-weighted recall | `rnd/tools/audit.py` (MIT pattern, no broker keys) |
+| 2 | EA31337/EA31337 | MT4/MT5 framework, SET files, Wine+MetaEditor compile | CI compile toolchain + SET-file convention |
+| 3 | geraked/metatrader5 | Backtest-report format/columns | `rnd/tools/ingest_mt5.py` HTML/XML parsing |
+| 4 | vdemydiuk/mtapi | MT5 terminal bridge over WebSocket | `rnd/tools/live_monitor.py` (optional, read-only) |
+| 5 | EarnForex/PositionSizer | Risk-based lot calc, margin-aware sizing | Reference for position sizing logic |
+| 6 | elrizwiraswara/nyao_scalper_mt5 | Signal scoring, dead-market filter, restart-safe state, on-chart dashboard | MQL5 include library patterns |
+| 7 | Opselon/NexusTradingForexBot | FastAPI+SSE dashboard, immutable SQLite ledger, forensic bug ledger | **ADOPT PATTERNS ONLY** (proprietary — do not copy code) |
+| 9 | freqtrade/freqtrade | Backtest schema, hyperopt sweeps, plot-profit, edge analysis | `rnd/tools/analyze.py` metrics; future parameter sweep |
+| 13 | Rikj000/MoniGoMani | Weighted signal + hyperopt | Concept for future optimization |
+
+**Non-goals (explicitly skipped):** ccxt/binance crypto code, Superalgos runtime, MCP server wholesale, Nexus proprietary code.
+
+---
+
+## 8. CI gate (`act` required before push)
+
+- `.github/workflows/ci.yml` runs: structural brace check → real MetaEditor compile → review gate (`--no-input`, continue-on-error) → artifact upload.
+- Before pushing: `act -W .github/workflows/ci.yml` must pass locally.
+- Never push directly to `main` without a PR; squash-merge; delete feature branch.
+
+---
+
+## 9. What to build next (accepted roadmap)
+
+These are **planned but not yet implemented** — pick any in order:
+
+1. `rnd/server/webhook_receiver.py` — FastAPI REST/webhook server so MT5 EAs can POST trade events (replaces file-only ingestion).
+2. `rnd/tools/backtest_runner.py` — headless MT5 Strategy Tester automation (Wine) so CI can run backtests unattended.
+3. `rnd/schema/EA_TRADE_SCHEMA.md` — expanded trade/position schema (entry/exit price, SL, TP, commission, swap, duration).
+4. MQL5 include library — `EzyMap_EventLib.mq5`, `EzyMap_RiskLib.mq5`, `EzyMap_DashboardLib.mq5` any EA can `#include`.
+5. `rnd/tools/parameter_sweep.py` — freqtrade-style hyperopt over EA input parameters.
+6. `rnd/tools/evidence_ledger.py` — SQLite immutable forensic ledger (Nexus pattern, patterns only).
+
+When you implement any of these, update this AGENTS.md and `rnd/README.md`, then commit per git policy.
