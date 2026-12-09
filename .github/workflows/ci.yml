@@ -89,12 +89,20 @@ jobs:
           # GitHub's hosted-runner Docker seccomp profile blocks syscalls
           # wineboot needs, so it hangs until its 300s timeout. Relax it and
           # give Wine a real shm segment.
-          # MetaEditor writes the .ex5 next to the source, and the container
-          # needs the source under an MQL5/ folder for its include staging.
+          # The container runs as uid-1000 and MetaEditor writes the .ex5
+          # next to the source, so copy the EA into a world-writable staging
+          # tree with an MQL5/ root (that root also drives include staging).
+          # The repo file may sit at either the old (root) or new
+          # (src/MQL5/) location depending on the branch state.
+          mkdir -p /tmp/cisrc/MQL5
+          cp "$GITHUB_WORKSPACE/src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5" /tmp/cisrc/MQL5/ 2>/dev/null \
+            || cp "$GITHUB_WORKSPACE/EzyMap_V3_190_REFINED_BTCUSD.mq5" /tmp/cisrc/MQL5/
+          test -s /tmp/cisrc/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5
+          chmod -R 777 /tmp/cisrc
           docker run --rm \
             --security-opt seccomp=unconfined \
             --ipc=host --shm-size=512m \
             -e XDG_RUNTIME_DIR=/tmp \
-            -v "$GITHUB_WORKSPACE":/src \
+            -v /tmp/cisrc:/src \
             psyb0t/mql-compiler:latest --text --werror \
             /src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5
