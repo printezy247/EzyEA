@@ -9,6 +9,10 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.normpath(os.path.join(HERE, "..", "tools"))
 
+# Imported for the top-CSV regression check below; the module has no side effects.
+sys.path.insert(0, TOOLS)
+import parameter_sweep
+
 
 def run(script, *args):
     return subprocess.run([sys.executable, os.path.join(TOOLS, script), *args],
@@ -31,6 +35,25 @@ def main():
                 f.write(json.dumps({"ts": f"2026-01-01T00:00:0{i}Z", "symbol": "BTCUSD",
                                     "magic": 2475176, "code": code,
                                     "msg": f"msg {i} with \"quote\" and \\ slash"}) + "\n")
+
+        # top-N CSV: missing / non-finite scores render blank, never crash
+        top_csv = os.path.join(td, "sweep_top.csv")
+        parameter_sweep.write_top_csv([
+            {"combo": {"InpPips": "5"}, "score": None, "trades": 3},
+            {"combo": {"InpPips": "10"}, "score": 1.5, "trades": 7},
+            {"combo": {"InpPips": "15"}, "score": float("-inf"), "trades": 2},
+            {"combo": {"InpPips": "16"}, "score": float("inf"), "trades": 1},
+            {"combo": {"InpPips": "17"}, "score": float("nan"), "trades": 1},
+        ], top_csv)
+        cells = open(top_csv, encoding="utf-8").read().splitlines()
+        assert cells == [
+            "InpPips,score,trades",
+            "5,,3",
+            "10,1.5000,7",
+            "15,,2",
+            "16,,1",
+            "17,,1",
+        ], cells
 
         # analyze + dashboard
         out = os.path.join(td, "out")
