@@ -106,3 +106,66 @@ jobs:
             -v /tmp/cisrc:/src \
             psyb0t/mql-compiler:latest --text --werror \
             /src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5
+
+  review:
+    name: Performance review gate
+    needs: compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run review gate (non-interactive)
+        run: |
+          mkdir -p rnd/out
+          python3 rnd/tools/review_gate.py \
+              --csv "$GITHUB_WORKSPACE/src/MQL5/EzyMap_V3_190_REFINED_BTCUSD_Report.csv" \
+              --events "$GITHUB_WORKSPACE/rnd/events/*.jsonl" \
+              --out rnd/out \
+              --ea-name "EzyMap V3.190 BTCUSD" \
+              --prompt "Review this EA build?" \
+              --no-input || true
+      - name: Upload review artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-dashboard
+          path: |
+            rnd/out/dashboard.html
+            rnd/out/summary.json
+          retention-days: 30
+
+  backtest:
+    name: Headless MT5 backtest (best-effort)
+    needs: compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run backtest runner (degrades if no MT5 terminal)
+        env:
+          MT5_TERMINAL: ${{ vars.MT5_TERMINAL || '' }}
+          MT5_DIR: ${{ vars.MT5_DIR || '' }}
+        run: |
+          if [ -z "$MT5_DIR" ] || [ ! -f "$MT5_DIR/terminal.exe" ]; then
+            echo "No MT5 terminal configured (set MT5_DIR vars). Skipping backtest automation."
+            exit 0
+          fi
+          mkdir -p rnd/out/backtest
+          python3 rnd/tools/backtest_runner.py \
+              --ea src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5 \
+              --terminal "$MT5_TERMINAL" \
+              --mt5-dir "$MT5_DIR" \
+              --symbol BTCUSD --timeframe H1 \
+              --from 2025.01.01 --to 2025.06.01 \
+              --out rnd/out/backtest || true
+      - name: Upload backtest reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-reports
+          path: |
+            rnd/out/backtest/*_Report.csv
+            rnd/out/backtest/*_Report.html
+          retention-days: 30
