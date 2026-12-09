@@ -6,7 +6,7 @@
 ## ⚠️ Read this before testing
 This is a port, not a drop-in. V3.180 P01–P13 parity fixes were never present in the ancestor and are still absent. `NowMs()` and `TradeRetcodePartial()` here are the V3.190 implementations. `ApplyUniversalRiskCap()` / `SetupRiskDistance()` do not exist in this line; duties live in `CapSetupVolumeForCentSafety()` and `CapVolumeForStandardRiskGuard()`.
 
-**Has not been compiled.** Same caveat as V3.190: brace/paren/bracket balance verified with a comment/string-aware tokenizer, all 299 inputs unique, no duplicate function definitions, `GetTickCount64()` appears exactly once inside `NowMs()`, `MQL_TESTER` count unchanged at 11. Expect MetaEditor errors on first pass.
+**Compiled clean** by real MetaEditor in CI (0 errors / 0 warnings). 301 inputs (295 V3.190 + 4 BTC guards + 2 R&D logging inputs), all unique; `GetTickCount64()` appears exactly once inside `NowMs()`; `MQL_TESTER` count unchanged at 11.
 
 ## What changed (BTC geometry defaults)
 BTCUSD strategy pip = 1 point (per `StrategyPipSize()` when `IsBTC()`). All distances below are in pips = price points.
@@ -89,7 +89,19 @@ Do NOT raise win rate by widening `InpPartialTPPercent` or lowering `InpPartialT
 | Session window clock | `TimeTradeServer()` (UTC epoch) with a `TimeCurrent()` fallback, so London/NY hours do not shift with chart timezone |
 | High-vol ATR source independent of S03 | Dedicated `iATR(PERIOD_M5)` handle created in `OnInit` when the guard is on; refreshed at most once per M5 close; released in `OnDeinit`; guard is a no-op (never a positive block) while ATR is unavailable |
 | All 4 new inputs default OFF/neutral | yes — STAGE0_BASELINE reproduces V3.190 BTC-default behaviour |
-| Compiles in MetaEditor | not verified — no MQL5 toolchain |
+| Compiles in MetaEditor | PASS — real MetaEditor 5.0.0.6380 in CI, 0 errors / 0 warnings |
 
 ## Test order
 Run `EzyMap_V3_190_BTCUSD_STAGE0_BASELINE.set` first and keep its report. Each subsequent `.set` is cumulative (STAGE3 = S1+S2+S3+S4+S5 plus BTC guards off). Load on top of your working set — they only list the V3.190 + BTC inputs, so every other setting keeps its current value. Flip the four BTC guards one at a time AFTER STAGE5 is stable.
+
+## R&D tooling (2026-12-09)
+Two new inputs, both default OFF (STAGE0 baseline unchanged):
+- `InpEzyJsonEventLog` — mirrors every `Log()` call to a JSONL file in
+  `Common\Files` with UTC timestamp, symbol, magic, stable event code and
+  message. Enables offline analysis by any AI agent without touching MT5.
+- `InpEzyJsonEventLogPrefix` — filename prefix.
+
+Offline analyzer/dashboard, MT5 report ingest, SHA-256 audit chain and optional
+read-only live monitor live under `rnd/`. See `rnd/README.md` and
+`rnd/docs/RND_FINDINGS.md` for the 13-repo research verdict and usage.
+Self-check: `python3 rnd/tests/self_check.py` -> PASS.
