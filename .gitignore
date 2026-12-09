@@ -5,5 +5,9 @@ rnd/out/
 __pycache__/
 *.log
 
+# Local dev environment (never commit)
+.venv/
+venv/
+
 # OS
 .DS_Store

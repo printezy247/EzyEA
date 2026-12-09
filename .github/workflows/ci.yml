@@ -109,30 +109,51 @@ jobs:
 
   review:
     name: Performance review gate
-    needs: compile
+    needs: [compile, backtest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch backtest reports (may not exist)
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: backtest-reports
+          path: rnd/out/backtest
       - name: Run review gate (non-interactive)
+        env:
+          # Without a configured MT5 terminal the backtest job skips, so
+          # this step has nothing to analyse — skip instead of failing.
+          REPORT_CSV: ${{ github.workspace }}/rnd/out/backtest/*_Report.csv
         run: |
-          mkdir -p rnd/out
-          python3 rnd/tools/review_gate.py \
-              --csv "$GITHUB_WORKSPACE/src/MQL5/EzyMap_V3_190_REFINED_BTCUSD_Report.csv" \
-              --events "$GITHUB_WORKSPACE/rnd/events/*.jsonl" \
-              --out rnd/out \
-              --ea-name "EzyMap V3.190 BTCUSD" \
-              --prompt "Review this EA build?" \
-              --no-input || true
+          set -e
+          shopt -s nullglob
+          reports=( $REPORT_CSV )
+          if [ ${#reports[@]} -eq 0 ]; then
+            echo "No backtest report available (MT5 terminal not configured). Skipping review gate."
+            exit 0
+          fi
+          mkdir -p rnd/out/review
+          gate=(python3 rnd/tools/review_gate.py
+                --csv "${reports[0]}"
+                --out rnd/out/review
+                --ea-name "EzyMap V3.190 BTCUSD"
+                --prompt "Review this EA build?"
+                --no-input)
+          if ls "$GITHUB_WORKSPACE"/rnd/out/backtest/*_Events_*.jsonl >/dev/null 2>&1; then
+            gate+=(--events "$GITHUB_WORKSPACE"/rnd/out/backtest/*_Events_*.jsonl)
+          fi
+          "${gate[@]}" || true
       - name: Upload review artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: review-dashboard
           path: |
-            rnd/out/dashboard.html
-            rnd/out/summary.json
+            rnd/out/review/dashboard.html
+            rnd/out/review/summary.json
           retention-days: 30
 
   backtest:

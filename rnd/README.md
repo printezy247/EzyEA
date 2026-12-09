@@ -184,10 +184,10 @@ The EA must call its `WriteEzyMapBacktestReport()` so the CSV lands in
 
 ---
 
-## Parameter sweep (freqtrade-style hyperopt)
+## Parameter sweep (freqtrade-style grid search)
 
-Offline planning layer — generate combinations from an input grid, run
-`analyze.py` over each, rank by objective:
+Two modes. Offline (default): evaluate report CSVs that already exist on disk,
+one per combination in grid order, and rank them:
 
 ```bash
 python3 rnd/tools/parameter_sweep.py \
@@ -199,8 +199,27 @@ python3 rnd/tools/parameter_sweep.py \
     --min-trades 30 \
     --out rnd/out/sweep_summary.json
 ```
-Emits `*_top.csv` (top-N for review) and `*_best.txt` (copy-paste inputs
-into the EA).
+
+Auto-run: render one `.set` per combination from a base `.set`, then drive
+Strategy Tester through `backtest_runner.py` under Wine, one run per
+combination (requires `--ea` and `--mt5-dir`; `--terminal` optional):
+
+```bash
+python3 rnd/tools/parameter_sweep.py \
+    --base-set EzyMap_V3_190_STAGE0_BASELINE.set \
+    --param InpTrailArmPips:5,7,10 \
+    --param InpTrailInitialDistancePips:7,10,15 \
+    --ea src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5 \
+    --mt5-dir /path/to/MT5 \
+    --backtest-from 2025.01.01 --backtest-to 2025.06.01 \
+    --objective profit_factor --min-trades 30 --run-backtests
+```
+
+`--objective` accepts `profit_factor|expectancy|win_rate|net_profit|sample_gate`;
+`--min-trades` filters combinations below the threshold before ranking.
+Emits `<summary>.json`, `<summary>_top.csv` (top-N for review) and
+`<summary>_best.txt` (one `Key=Value` line per input of the best
+combination, which doubles as an `.set` overlay).
 
 ---
 

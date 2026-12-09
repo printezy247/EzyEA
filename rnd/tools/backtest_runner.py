@@ -124,8 +124,12 @@ def run_backtest(argv=None) -> int:
     experts_dir = mt5_dir / "MQL5" / "Experts"
     experts_dir.mkdir(parents=True, exist_ok=True)
     if ex5_path.exists():
-        shutil.copy2(ex5_path, experts_dir / ex5_path.name)
-        print(f"Staged {ex5_path.name} into {experts_dir}")
+        dst = experts_dir / ex5_path.name
+        if ex5_path.resolve() != dst.resolve():
+            shutil.copy2(ex5_path, dst)
+            print(f"Staged {ex5_path.name} into {experts_dir}")
+        else:
+            print(f"{ex5_path.name} already staged in {experts_dir}")
     else:
         print(f"Compiled .ex5 not found: {ex5_path}. "
               "Run the MetaEditor compile step first.", file=sys.stderr)
@@ -136,7 +140,9 @@ def run_backtest(argv=None) -> int:
     if args.set_file:
         set_path = Path(args.set_file)
         if set_path.exists():
-            shutil.copy2(set_path, experts_dir / set_path.name)
+            dst_set = experts_dir / set_path.name
+            if set_path.resolve() != dst_set.resolve():
+                shutil.copy2(set_path, dst_set)
             set_arg = f"/set:{set_path.name}"
         else:
             print(f"Set file not found: {set_path}", file=sys.stderr)
