@@ -139,7 +139,7 @@ From `docs/RND_FINDINGS.md` (13 repos reviewed):
 | 5 | EarnForex/PositionSizer | Risk-based lot calc, margin-aware sizing | Reference for position sizing logic |
 | 6 | elrizwiraswara/nyao_scalper_mt5 | Signal scoring, dead-market filter, restart-safe state, on-chart dashboard | MQL5 include library patterns |
 | 7 | Opselon/NexusTradingForexBot | FastAPI+SSE dashboard, immutable SQLite ledger, forensic bug ledger | **ADOPT PATTERNS ONLY** (proprietary — do not copy code) |
-| 9 | freqtrade/freqtrade | Backtest schema, hyperopt sweeps, plot-profit, edge analysis | `rnd/tools/analyze.py` metrics; future parameter sweep |
+| 9 | freqtrade/freqtrade | Backtest schema, hyperopt sweeps, plot-profit, edge analysis | `rnd/tools/analyze.py`, `parameter_sweep.py` |
 | 13 | Rikj000/MoniGoMani | Weighted signal + hyperopt | Concept for future optimization |
 
 **Non-goals (explicitly skipped):** ccxt/binance crypto code, Superalgos runtime, MCP server wholesale, Nexus proprietary code.
@@ -148,21 +148,31 @@ From `docs/RND_FINDINGS.md` (13 repos reviewed):
 
 ## 8. CI gate (`act` required before push)
 
-- `.github/workflows/ci.yml` runs: structural brace check → real MetaEditor compile → review gate (`--no-input`, continue-on-error) → best-effort headless backtest (`backtest_runner.py`, degrades if no MT5 terminal) → artifact upload.
+- `.github/workflows/ci.yml` runs: structural brace check → real MetaEditor compile → best-effort headless backtest (`backtest_runner.py`, degrades if no MT5 terminal) → review gate (`--no-input`, non-blocking; reads `rnd/out/backtest/*_Report.csv` from the backtest job's uploaded artifact) → artifact upload.
 - Before pushing: `act -W .github/workflows/ci.yml` must pass locally.
 - Never push directly to `main` without a PR; squash-merge; delete feature branch.
 
 ---
 
-## 9. What to build next (accepted roadmap)
+## 9. What remains (open work)
 
-These are **planned but not yet implemented** — pick any in order:
+The roadmap items previously listed here are implemented: the webhook
+receiver (stdlib + FastAPI variants), headless backtest runner, trade
+schema, MQL5 include library, parameter sweep, evidence ledger. Open items,
+in rough priority order:
 
-1. `rnd/server/webhook_receiver.py` — FastAPI REST/webhook server so MT5 EAs can POST trade events (replaces file-only ingestion).
-2. `rnd/tools/backtest_runner.py` — headless MT5 Strategy Tester automation (Wine) so CI can run backtests unattended.
-3. `rnd/schema/EA_TRADE_SCHEMA.md` — expanded trade/position schema (entry/exit price, SL, TP, commission, swap, duration).
-4. MQL5 include library — `EzyMap_EventLib.mq5`, `EzyMap_RiskLib.mq5`, `EzyMap_DashboardLib.mq5` any EA can `#include`.
-5. `rnd/tools/parameter_sweep.py` — freqtrade-style hyperopt over EA input parameters.
-6. `rnd/tools/evidence_ledger.py` — SQLite immutable forensic ledger (Nexus pattern, patterns only).
+1. `rnd/tools/parameter_sweep.py --run-backtests` end-to-end on a real
+   MT5/Wine machine (the CLI path is implemented; no terminal has been
+   available to validate it here — `backtest_runner.py` exits 2
+   cleanly without Wine/terminal, so the failure mode is safe).
+2. A sweep integration test against `rnd/tests/self_check.py` covering
+   `.set` rendering and grid expansion (currently manual verification).
+3. Remaining `rnd/schema/EA_TRADE_SCHEMA.md` fields emitted from the EA
+   (price levels and MFE/MAE are consumed by the analyzer; emission is
+   still file-side instrumentation).
+4. `.github/workflows/ci.yml` review step assumes the backtest artifact
+   exists; it skips cleanly otherwise, but wiring the review gate to a
+   cached reference run would make it meaningful on PRs.
 
-When you implement any of these, update this AGENTS.md and `rnd/README.md`, then commit per git policy.
+When you implement any of these, update this AGENTS.md and `rnd/README.md`,
+then commit per git policy.
