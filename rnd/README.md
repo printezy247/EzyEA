@@ -142,6 +142,28 @@ WebRequest("POST", "http://your-server:8080/event",
            "Content-Type: application/json\r\n", payload);
 ```
 
+### Live data flow — end-to-end test
+Verify the full pipeline (MT5 EA → webhook → JSONL → analyzer → dashboard)
+with synthetic events:
+
+```bash
+python3 rnd/tools/simulate_mt5_events.py --out rnd/out/sim
+# Open rnd/out/sim/dashboard/dashboard.html in a browser.
+```
+
+This starts the receiver, POSTs synthetic `READY`/`ENTRY`/`GUARD_*`/`PARTIAL_TP`/
+`CLOSE`/`RECONCILE` events, verifies the JSONL log, the SHA-256 audit chain
+(incl. tamper detection), and builds a dashboard from the events.
+
+### Run the receiver as a shell script
+```bash
+./rnd/tools/run_webhook_receiver.sh --port 8080 \
+    --out rnd/out/webhook_events.jsonl \
+    --chain rnd/out/webhook_chain.jsonl
+```
+Then point your EA's `InpEzyWebhookURL` at `http://127.0.0.1:8080/event` and
+set `InpEzyWebhookEnabled=true`.
+
 ---
 
 ## Backtest automation (headless)
@@ -202,15 +224,22 @@ Any edit to a past row breaks verification.
 #include <EzyMap/EventLib.mq5>
 #include <EzyMap/RiskLib.mq5>
 #include <EzyMap/DashboardLib.mq5>
+#include <EzyMap/WebhookLib.mq5>
 
 // In your EA inputs:
 input bool   InpEzyJsonEventLog   = false;
 input string InpEzyEventLogPrefix = "EA_Events";
+input bool   InpEzyWebhookEnabled = false;
+input string InpEzyWebhookURL     = "http://127.0.0.1:8080/event";
 
 // In OnInit / OnTradeTransaction / OnDeinit:
 EzyEventLogger logger;
 logger.Init(MagicNumber, InpEzyEventLogPrefix, InpEzyJsonEventLog);
 logger.Write("ENTRY", "ticket=123 buy 0.10 @ 67120");
+
+EzyWebhookHook hook;
+hook.Init(InpEzyWebhookURL, MagicNumber, InpEzyWebhookEnabled);
+hook.Post("ENTRY", "ticket=123 buy 0.10 @ 67120");  // posts to webhook + local JSONL
 
 EzyRiskCalculator risk;
 double lots = risk.CalcLotsForRiskPct(equity, 1.0, entry, stop);

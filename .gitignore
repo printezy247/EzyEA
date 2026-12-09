@@ -1,1 +1,9 @@
-.claude/
+# Build / analysis artifacts (generated, not source)
+rnd/out/
+*.ex5
+*.pyc
+__pycache__/
+*.log
+
+# OS
+.DS_Store
