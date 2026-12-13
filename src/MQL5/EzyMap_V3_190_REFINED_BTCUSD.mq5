@@ -198,6 +198,18 @@ input bool   InpAllowCentMinimumLotFallback       = true;
 input double InpCentMinimumLotMaxRiskPct          = 5.00;
 input double InpCentMinimumLotMaxMarginPct        = 25.0;
 input double InpCentMinimumEffectiveEquity        = 1.0;
+
+// STANDARD-ACCOUNT MINIMUM-LOT FALLBACK. Off by default, so live standard-account
+// risk behaviour is unchanged. When ON, the broker minimum lot becomes a
+// candidate on the standard path too, accepted only if its real OrderCalcProfit
+// risk and OrderCalcMargin stay inside the ceilings below.
+//
+// This exists because a wide-contract symbol can make the risk guard a dead end:
+// BTCUSD at 0.01 lot with a 120-price stop risks ~$120, so the 5% guard needs
+// ~$2,400 equity and a smaller account can never submit any entry at all.
+input bool   InpAllowStandardMinimumLotFallback   = false;
+input double InpStandardMinimumLotMaxRiskPct      = 10.0;
+input double InpStandardMinimumLotMaxMarginPct    = 25.0;
 // LIVE-CENT EXECUTION PROFILE. When proportional volume is below
 // the broker minimum, 0.01 is treated only as a candidate. It is
 // accepted solely when broker-native risk and margin calculations
@@ -405,8 +417,64 @@ input double InpLiveLimitGeometryExtensionPips = 60.0;
 // Spread filter enabled by default (was 0/disabled). 120 points is a starting
 // guard for XAUUSD (~12 pips) meant to block news-driven spread blowouts while
 // still allowing normal quoted spread through. Tune to your broker's typical
-// spread plus headroom; set back to 0 to disable.
+// spread plus headroom; set back to 0 to disable. Used only by the static
+// branch, i.e. when InpAutoCalibrateSpreadCap is false.
 input int    InpMaxSpreadPoints          = 120;
+//
+// SPREAD AUTO-CALIBRATION (ported from the V2.2 BTCUSD line and the V3_116/
+// V3_126 BTCUSD builds, which all carry it; this V3.190 port had dropped it).
+//
+// InpMaxSpreadPoints is a raw-point ceiling tuned for FX/metals. On a 2-digit
+// BTCUSD symbol _Point is 0.01, so an ordinary 25-price spread is 2500 points -
+// 20x the 120 default - and every quote was rejected, which is why a BTCUSD
+// tester run produced zero entries. A static number cannot be right for both
+// FX and BTC, so calibrate from the symbol's own observed spread instead.
+//
+// While calibrating the filter FAILS OPEN (returns true) and only starts
+// enforcing once InpSpreadCalibrationTicks samples have been collected. Set
+// InpAutoCalibrateSpreadCap=false to get the old static behaviour exactly.
+input bool   InpAutoCalibrateSpreadCap       = true;
+input int    InpSpreadCalibrationTicks       = 100;
+input double InpSpreadCalibrationMultiplier  = 3.0;
+// Dedicated ceiling for the calibrated cap. Deliberately NOT InpMaxSpreadPoints:
+// a leftover FX-scale value there would silently clamp a correctly-measured BTC
+// cap straight back down, which is a real bug confirmed on the V2.2 BTC line.
+// 0 = uncapped, trust median*multiplier.
+input int    InpSpreadCalibrationCeilingPoints = 0;
+
+// PHASE-1 DRAWDOWN PROTECTIONS (2026-12-13). All OFF by default, so the
+// baseline behaviour is byte-for-byte unchanged unless a .set enables them.
+// Goal: maximum trade frequency the broker allows, with minimum drawdown from
+// that frequency. Frequency multiplies costs linearly, so these three gates
+// protect the account without reducing signal generation:
+//   1. COST GATE: block an entry whose estimated round-trip cost (current
+//      spread + slippage allowance) exceeds a % of its stop distance. On
+//      BTCUSD the measured spread is ~25 price against a 120-price stop, i.e.
+//      cost is already ~21% of the stop before slippage or commission.
+//   2. SPREAD REGIME GATE: block entries when the current spread is well above
+//      the symbol's calibrated median spread. Trade calm quotes only.
+//      Requires InpAutoCalibrateSpreadCap=true (the median comes from it).
+//   3. CONSECUTIVE-LOSS COOLDOWN: after N losing closes in a row, pause new
+//      entries for a fixed period instead of compounding a bad regime.
+//
+// WIRED (2026-12-13): all three gates are enforced on every entry path
+// (PlacePersistentLayer, PlaceOneLayer, SubmitDirectZeroConfMarket) through
+// EntryDrawdownGatesAllow(), called after the spread filter and before
+// submission. Each gate fails OPEN when its data is unavailable (no tick, no
+// stop distance, median not yet calibrated), so a data gap can never lock
+// trading out. Blocking emits a GUARD_* log line, which EzyEventCode() maps
+// to GUARD_COST_GATE, GUARD_SPREAD_REGIME or GUARD_LOSS_COOLDOWN, so the R&D
+// analyzer counts these as guard blocks automatically. The loss streak is
+// fed by RecordClosedDealForLossStreak() on every closing deal and rebuilt
+// from deal history in OnInit(), so a restart cannot forgive a losing run.
+input bool   InpUseCostGate                       = false;
+input double InpCostGateMaxPctOfStop              = 25.0;
+input int    InpCostGateSlippagePoints            = 100; // round-trip allowance, raw points
+input bool   InpUseSpreadRegimeGate               = false;
+input double InpSpreadRegimeGateMultiplier        = 1.5;
+input bool   InpUseConsecutiveLossCooldown        = false;
+input int    InpMaxConsecutiveLosses              = 3;
+input int    InpLossCooldownMinutes               = 30;
 input int    InpDeviationPoints          = 20;
 input bool   InpUseAsyncMode             = false;
 input bool   InpUseLimitStopLayers       = true;
@@ -1217,6 +1285,20 @@ datetime g_resultTime=0;
 string g_historicalMarkerNames[];
 int g_historicalMarkerSerial=0;
 
+// Auto-calibrating spread guard state. g_spreadCalEffectiveCap<0.0 means
+// "still collecting samples"; the filter fails open until it is set.
+double g_spreadCalSamples[];
+int    g_spreadCalCount=0;
+double g_spreadCalEffectiveCap=-1.0;
+
+// Phase-1 drawdown gate state. The consecutive-loss streak is rebuilt from
+// deal history in OnInit (see RebuildConsecutiveLossStreak) so a terminal
+// restart, a recompile or a timeframe switch cannot silently forgive a
+// losing run and reopen entries the cooldown was meant to block.
+int      g_consecutiveLosses=0;
+datetime g_lastLossCloseClock=0;
+long     g_lastLossDealTicket=0;
+
 ENUM_TIMEFRAMES g_directionTF=PERIOD_H1;
 ENUM_TIMEFRAMES g_supportTF=PERIOD_M15;
 ENUM_TIMEFRAMES g_confirmTF=PERIOD_M5;
@@ -1348,6 +1430,18 @@ bool M5ClosedLossCapacityAvailable(string context);
 void CancelAllPendingAtM5ClosedLossCap();
 void EnforceM5ClosedLossCap();
 bool SpreadAllowed();
+double EffectiveMaxSpreadPoints();
+
+// Phase-1 drawdown gates. All three are OFF by default, so a build with no
+// .set behaves exactly as before.
+double CurrentSpreadPoints();
+double CalibratedMedianSpreadPoints();
+bool   CostGateAllows(double stopDistancePrice,string context);
+bool   SpreadRegimeGateAllows(string context);
+bool   ConsecutiveLossCooldownAllows(string context);
+bool   EntryDrawdownGatesAllow(double stopDistancePrice,string context);
+void   RecordClosedDealForLossStreak(ulong dealTicket);
+void   RebuildConsecutiveLossStreak();
 bool SubmitDirectZeroConfMarket();
 void ProcessDirectZeroConfluenceTriggers();
 bool IsLiveXAUUSDscProtectionChart();
@@ -2671,6 +2765,13 @@ bool SubmitDirectZeroConfMarket()
    double requested=ConfidenceSetupLot(0);
    double volume=CapSetupVolumeForCentSafety(direction,entry,brokerSL,requested);
    double minVolume=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+
+   // Phase-1 drawdown gates, measured against the stop this order will
+   // actually carry (exactDistance), not a re-derived approximation.
+   if(!EntryDrawdownGatesAllow(
+         MathAbs(entry-brokerSL)>0.0?MathAbs(entry-brokerSL):exactDistance,
+         "DIRECT ZERO-CONF "+g_directZeroConf.triggerText))
+      return false;
 
    if(volume<minVolume-1e-12)
    {
@@ -7173,6 +7274,9 @@ string EzyEventCode(string msg)
    if(StringFind(msg,"SCALE-IN")>=0)          return "SCALE_IN";
    if(StringFind(msg,"RECONCILIATION")>=0)    return "RECONCILE";
    if(StringFind(msg,"PARTIAL")>=0)           return "PARTIAL_TP";
+   if(StringFind(msg,"GUARD COST GATE")>=0)     return "GUARD_COST_GATE";
+   if(StringFind(msg,"GUARD SPREAD REGIME")>=0) return "GUARD_SPREAD_REGIME";
+   if(StringFind(msg,"GUARD LOSS COOLDOWN")>=0) return "GUARD_LOSS_COOLDOWN";
    if(StringFind(msg,"CAP BLOCK")>=0)         return "RISK_CAP_BLOCK";
    if(StringFind(msg,"BLOCK")>=0)             return "BLOCK";
    if(StringFind(msg,"READY")>=0)             return "READY";
@@ -7640,12 +7744,63 @@ double CapVolumeForStandardRiskGuard(int direction,
 
    if(maxByRisk<minVol-1e-12)
    {
+      // State the equity that WOULD clear the cap. Without this the block is a
+      // dead end: on a wide-contract symbol (BTCUSD min lot 0.01 risks ~$120 at
+      // a 120-price stop) a small tester deposit can never satisfy the cap and
+      // no entry is ever submitted.
+      double requiredEquity=(InpConfidenceLotRiskGuardPct>0.0)
+                            ? (lossPerLot*minVol*100.0/InpConfidenceLotRiskGuardPct)
+                            : 0.0;
+
       Log("STANDARD RISK GUARD BLOCK | requested="+
           DoubleToString(normalized,VolumeDigits())+
           " | entry->SL loss/lot="+DoubleToString(lossPerLot,2)+
           " | equity="+DoubleToString(equity,2)+
           " | cap="+DoubleToString(InpConfidenceLotRiskGuardPct,2)+"%"+
+          " | broker minimum lot="+DoubleToString(minVol,VolumeDigits())+
+          " risks "+DoubleToString(lossPerLot*minVol,2)+
+          " | minimum equity needed="+DoubleToString(requiredEquity,2)+
           " | even the broker minimum lot exceeds the risk cap");
+
+      // Optional escape hatch: accept the broker minimum only when its real
+      // risk and margin stay inside the standard fallback ceilings. Off by
+      // default, so live behaviour is unchanged unless explicitly enabled.
+      if(InpAllowStandardMinimumLotFallback)
+      {
+         double minLotLoss=lossPerLot*minVol;
+         double minLotRiskPct=(equity>0.0)?minLotLoss/equity*100.0:DBL_MAX;
+
+         double marginPerLot=0.0;
+         double minLotMarginPct=DBL_MAX;
+         double freeMargin=MathMax(0.0,AccountInfoDouble(ACCOUNT_MARGIN_FREE));
+         if(OrderCalcMargin(orderType,_Symbol,1.0,entry,marginPerLot) &&
+            marginPerLot>0.0 && freeMargin>0.0)
+            minLotMarginPct=(marginPerLot*minVol)/freeMargin*100.0;
+
+         bool riskOK=(InpStandardMinimumLotMaxRiskPct<=0.0 ||
+                      minLotRiskPct<=InpStandardMinimumLotMaxRiskPct+1e-9);
+         bool marginOK=(InpStandardMinimumLotMaxMarginPct<=0.0 ||
+                        minLotMarginPct<=InpStandardMinimumLotMaxMarginPct+1e-9);
+
+         if(riskOK && marginOK)
+         {
+            Log("STANDARD MINIMUM LOT FALLBACK | allowed="+
+                DoubleToString(minVol,VolumeDigits())+
+                " | calculated risk="+DoubleToString(minLotRiskPct,2)+"%"+
+                " / max "+DoubleToString(InpStandardMinimumLotMaxRiskPct,2)+"%"+
+                " | calculated margin="+DoubleToString(minLotMarginPct,2)+"%"+
+                " / max "+DoubleToString(InpStandardMinimumLotMaxMarginPct,2)+"%");
+            return NormalizeDouble(minVol,VolumeDigits());
+         }
+
+         Log("STANDARD MINIMUM LOT REJECTED | broker minimum="+
+             DoubleToString(minVol,VolumeDigits())+
+             " | risk="+DoubleToString(minLotRiskPct,2)+"% / max "+
+             DoubleToString(InpStandardMinimumLotMaxRiskPct,2)+"%"+
+             " | margin="+DoubleToString(minLotMarginPct,2)+"% / max "+
+             DoubleToString(InpStandardMinimumLotMaxMarginPct,2)+"%");
+      }
+
       return 0.0;
    }
 
@@ -7923,16 +8078,398 @@ bool TradingEnvironmentReady(string &reason)
    return true;
 }
 
+// Median-of-samples helper for the auto-calibrating spread guard.
+double MedianOfSpreadSamples(double &values[],int count)
+{
+   if(count<=0) return 0.0;
+
+   double copy[];
+   ArrayResize(copy,count);
+   for(int i=0;i<count;i++) copy[i]=values[i];
+   ArraySort(copy);
+
+   if(count%2==1) return copy[count/2];
+   return 0.5*(copy[count/2-1]+copy[count/2]);
+}
+
+// Effective spread ceiling currently in force, in raw points.
+//   0  -> filter disabled (InpMaxSpreadPoints<=0 on the static path)
+//  -1  -> still calibrating; caller fails open
+double EffectiveMaxSpreadPoints()
+{
+   if(!InpAutoCalibrateSpreadCap)
+      return (InpMaxSpreadPoints<=0)?0.0:(double)InpMaxSpreadPoints;
+
+   return g_spreadCalEffectiveCap;
+}
+
 bool SpreadAllowed()
 {
-   if(InpMaxSpreadPoints<=0) return true;
-
    MqlTick tick;
    if(!SymbolInfoTick(_Symbol,tick))
       return false;
 
    double spread=(tick.ask-tick.bid)/_Point;
-   return (spread<=InpMaxSpreadPoints);
+
+   // Static path: byte-identical to the original behaviour.
+   if(!InpAutoCalibrateSpreadCap)
+   {
+      if(InpMaxSpreadPoints<=0) return true;
+      return (spread<=InpMaxSpreadPoints);
+   }
+
+   if(g_spreadCalEffectiveCap>=0.0)
+      return (spread<=g_spreadCalEffectiveCap);
+
+   // Collecting samples. The filter fails open here on purpose: with a static
+   // cap an unknown-but-wide symbol rejects everything forever, so a short
+   // unenforced warmup is what lets calibration ever complete.
+   int required=MathMax(20,InpSpreadCalibrationTicks);
+
+   if(g_spreadCalCount<ArraySize(g_spreadCalSamples))
+   {
+      g_spreadCalSamples[g_spreadCalCount]=spread;
+      g_spreadCalCount++;
+   }
+
+   if(g_spreadCalCount>=required)
+   {
+      double median=MedianOfSpreadSamples(g_spreadCalSamples,g_spreadCalCount);
+      double mult=MathMax(1.0,InpSpreadCalibrationMultiplier);
+      double effective=median*mult;
+
+      if(InpSpreadCalibrationCeilingPoints>0)
+         effective=MathMin(effective,(double)InpSpreadCalibrationCeilingPoints);
+
+      g_spreadCalEffectiveCap=MathMax(1.0,effective);
+
+      Log("SPREAD AUTO-CALIBRATION COMPLETE"+
+          " | samples="+IntegerToString(g_spreadCalCount)+
+          " | median observed="+DoubleToString(median,1)+" points"+
+          " | multiplier="+DoubleToString(mult,2)+
+          " | ceiling(InpSpreadCalibrationCeilingPoints)="+
+          IntegerToString(InpSpreadCalibrationCeilingPoints)+
+          (InpSpreadCalibrationCeilingPoints<=0?" (uncapped)":"")+
+          " | EFFECTIVE CAP NOW ENFORCED="+
+          DoubleToString(g_spreadCalEffectiveCap,1)+" points");
+   }
+
+   return true; // fail open while calibrating
+}
+
+//---------------------- Phase-1 drawdown gates ----------------------
+// Current spread in raw points, or -1.0 when no tick is readable.
+double CurrentSpreadPoints()
+{
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol,tick))
+      return -1.0;
+
+   return (tick.ask-tick.bid)/_Point;
+}
+
+// Median spread of the calibration samples, in raw points.
+// Returns 0.0 while the sample set is still too small: callers treat 0.0 as
+// "unknown" and fail open, exactly like SpreadAllowed() does during warmup.
+double CalibratedMedianSpreadPoints()
+{
+   int required=MathMax(20,InpSpreadCalibrationTicks);
+
+   if(g_spreadCalCount<required)
+      return 0.0;
+
+   return MedianOfSpreadSamples(g_spreadCalSamples,g_spreadCalCount);
+}
+
+// GATE 1 - COST GATE.
+// Blocks an entry whose estimated round-trip cost is too large a fraction of
+// the distance to its stop. Cost = current spread + a slippage allowance, both
+// converted from raw points to price. A trade whose cost eats a big share of
+// its stop is a trade whose edge is already spent before it opens.
+bool CostGateAllows(double stopDistancePrice,string context)
+{
+   if(!InpUseCostGate)
+      return true;
+
+   double stopDistance=MathAbs(stopDistancePrice);
+
+   if(stopDistance<=0.0)
+   {
+      Log("GUARD COST GATE | context="+context+
+          " | stop distance is zero or unreadable, gate fails open");
+      return true;
+   }
+
+   double spreadPoints=CurrentSpreadPoints();
+
+   if(spreadPoints<0.0)
+   {
+      Log("GUARD COST GATE | context="+context+
+          " | no readable tick, gate fails open");
+      return true;
+   }
+
+   double slippagePoints=(double)MathMax(0,InpCostGateSlippagePoints);
+   double costPrice=(spreadPoints+slippagePoints)*_Point;
+   double costPct=100.0*costPrice/stopDistance;
+
+   if(costPct<=InpCostGateMaxPctOfStop)
+      return true;
+
+   Log("GUARD COST GATE BLOCK"+
+       " | context="+context+
+       " | spread="+DoubleToString(spreadPoints,1)+" points"+
+       " | slippage allowance="+DoubleToString(slippagePoints,0)+" points"+
+       " | round-trip cost="+DoubleToString(costPrice,_Digits)+
+       " | stop distance="+DoubleToString(stopDistance,_Digits)+
+       " | cost="+DoubleToString(costPct,2)+"% of stop"+
+       " | limit="+DoubleToString(InpCostGateMaxPctOfStop,2)+"%");
+
+   return false;
+}
+
+// GATE 2 - SPREAD REGIME GATE.
+// Blocks entries when the current spread is well above the symbol's own
+// calibrated median. This trades calm quotes only and leaves signal
+// generation untouched. Needs InpAutoCalibrateSpreadCap=true, because the
+// median is measured by that calibration; without it the gate fails open.
+bool SpreadRegimeGateAllows(string context)
+{
+   if(!InpUseSpreadRegimeGate)
+      return true;
+
+   if(!InpAutoCalibrateSpreadCap)
+   {
+      Log("GUARD SPREAD REGIME | context="+context+
+          " | InpUseSpreadRegimeGate needs InpAutoCalibrateSpreadCap=true"+
+          " | gate fails open");
+      return true;
+   }
+
+   double median=CalibratedMedianSpreadPoints();
+
+   if(median<=0.0)
+   {
+      Log("GUARD SPREAD REGIME | context="+context+
+          " | median not calibrated yet (samples="+
+          IntegerToString(g_spreadCalCount)+
+          "/"+IntegerToString(MathMax(20,InpSpreadCalibrationTicks))+
+          ") | gate fails open");
+      return true;
+   }
+
+   double spreadPoints=CurrentSpreadPoints();
+
+   if(spreadPoints<0.0)
+   {
+      Log("GUARD SPREAD REGIME | context="+context+
+          " | no readable tick, gate fails open");
+      return true;
+   }
+
+   double mult=MathMax(1.0,InpSpreadRegimeGateMultiplier);
+   double limit=median*mult;
+
+   if(spreadPoints<=limit)
+      return true;
+
+   Log("GUARD SPREAD REGIME BLOCK"+
+       " | context="+context+
+       " | spread="+DoubleToString(spreadPoints,1)+" points"+
+       " | calibrated median="+DoubleToString(median,1)+" points"+
+       " | multiplier="+DoubleToString(mult,2)+
+       " | limit="+DoubleToString(limit,1)+" points");
+
+   return false;
+}
+
+// GATE 3 - CONSECUTIVE-LOSS COOLDOWN.
+// After InpMaxConsecutiveLosses losing closes in a row, stop opening new
+// entries for InpLossCooldownMinutes. The streak is counted in
+// RecordClosedDealForLossStreak() from real deal history, and rebuilt in
+// OnInit, so a restart cannot forgive a losing run.
+bool ConsecutiveLossCooldownAllows(string context)
+{
+   if(!InpUseConsecutiveLossCooldown)
+      return true;
+
+   if(InpMaxConsecutiveLosses<=0 || InpLossCooldownMinutes<=0)
+      return true;
+
+   if(g_consecutiveLosses<InpMaxConsecutiveLosses)
+      return true;
+
+   if(g_lastLossCloseClock<=0)
+      return true;
+
+   datetime cooldownEnds=
+      (datetime)((long)g_lastLossCloseClock+
+                 (long)InpLossCooldownMinutes*60);
+
+   if(TimeCurrent()>=cooldownEnds)
+      return true;
+
+   Log("GUARD LOSS COOLDOWN BLOCK"+
+       " | context="+context+
+       " | consecutive losing closes="+
+       IntegerToString(g_consecutiveLosses)+
+       "/"+IntegerToString(InpMaxConsecutiveLosses)+
+       " | last losing close="+
+       TimeToString(g_lastLossCloseClock,TIME_DATE|TIME_MINUTES)+
+       " | cooldown ends="+
+       TimeToString(cooldownEnds,TIME_DATE|TIME_MINUTES)+
+       " | remaining="+
+       IntegerToString((int)((cooldownEnds-TimeCurrent()+59)/60))+" min");
+
+   return false;
+}
+
+// All three gates in one call, cheapest state check first. Every gate fails
+// open on missing data, so an unreadable tick can never lock trading out.
+bool EntryDrawdownGatesAllow(double stopDistancePrice,string context)
+{
+   if(!SpreadRegimeGateAllows(context))
+      return false;
+
+   if(!CostGateAllows(stopDistancePrice,context))
+      return false;
+
+   if(!ConsecutiveLossCooldownAllows(context))
+      return false;
+
+   return true;
+}
+
+// Net P/L of a deal including costs, matching the accounting used by
+// RegisterDealAnalytics() so the streak and the journal agree on winners.
+double ClosedDealNetProfit(ulong dealTicket)
+{
+   return HistoryDealGetDouble(dealTicket,DEAL_PROFIT)+
+          HistoryDealGetDouble(dealTicket,DEAL_COMMISSION)+
+          HistoryDealGetDouble(dealTicket,DEAL_SWAP)+
+          HistoryDealGetDouble(dealTicket,DEAL_FEE);
+}
+
+// Feed a closing deal into the consecutive-loss streak. Winning (or exactly
+// break-even) closes reset the streak to zero.
+void RecordClosedDealForLossStreak(ulong dealTicket)
+{
+   if(!InpUseConsecutiveLossCooldown)
+      return;
+
+   if(dealTicket==0 || dealTicket==g_lastLossDealTicket)
+      return;
+
+   if(!HistoryDealSelect(dealTicket))
+      return;
+
+   if(HistoryDealGetString(dealTicket,DEAL_SYMBOL)!=_Symbol)
+      return;
+
+   if((ulong)HistoryDealGetInteger(dealTicket,DEAL_MAGIC)!=InpMagicNumber)
+      return;
+
+   ENUM_DEAL_ENTRY entry=
+      (ENUM_DEAL_ENTRY)HistoryDealGetInteger(dealTicket,DEAL_ENTRY);
+
+   if(entry!=DEAL_ENTRY_OUT && entry!=DEAL_ENTRY_OUT_BY)
+      return;
+
+   g_lastLossDealTicket=(long)dealTicket;
+
+   double net=ClosedDealNetProfit(dealTicket);
+
+   datetime closeClock=(datetime)HistoryDealGetInteger(dealTicket,DEAL_TIME);
+
+   if(closeClock<=0)
+      closeClock=TimeCurrent();
+
+   if(net<0.0)
+   {
+      g_consecutiveLosses++;
+      g_lastLossCloseClock=closeClock;
+
+      Log("LOSS STREAK | losing close net="+DoubleToString(net,2)+
+          " | consecutive losing closes now="+
+          IntegerToString(g_consecutiveLosses)+
+          (InpMaxConsecutiveLosses>0 &&
+           g_consecutiveLosses>=InpMaxConsecutiveLosses
+              ? " | cooldown of "+
+                IntegerToString(InpLossCooldownMinutes)+
+                " min now active"
+              : ""));
+
+      return;
+   }
+
+   if(g_consecutiveLosses>0)
+      Log("LOSS STREAK RESET | non-losing close net="+
+          DoubleToString(net,2)+
+          " | previous streak="+
+          IntegerToString(g_consecutiveLosses));
+
+   g_consecutiveLosses=0;
+}
+
+// Rebuild the streak from deal history at startup. Walks the closes of this
+// symbol+magic in time order and counts the trailing run of losing closes.
+void RebuildConsecutiveLossStreak()
+{
+   g_consecutiveLosses=0;
+   g_lastLossCloseClock=0;
+   g_lastLossDealTicket=0;
+
+   if(!InpUseConsecutiveLossCooldown)
+      return;
+
+   if(!HistorySelect(0,TimeCurrent()))
+   {
+      Log("LOSS STREAK REBUILD | deal history unreadable, streak starts at 0");
+      return;
+   }
+
+   int total=HistoryDealsTotal();
+   int streak=0;
+   datetime lastLossClock=0;
+
+   for(int i=0;i<total;i++)
+   {
+      ulong ticket=HistoryDealGetTicket(i);
+
+      if(ticket==0)
+         continue;
+
+      if(HistoryDealGetString(ticket,DEAL_SYMBOL)!=_Symbol)
+         continue;
+
+      if((ulong)HistoryDealGetInteger(ticket,DEAL_MAGIC)!=InpMagicNumber)
+         continue;
+
+      ENUM_DEAL_ENTRY entry=
+         (ENUM_DEAL_ENTRY)HistoryDealGetInteger(ticket,DEAL_ENTRY);
+
+      if(entry!=DEAL_ENTRY_OUT && entry!=DEAL_ENTRY_OUT_BY)
+         continue;
+
+      if(ClosedDealNetProfit(ticket)<0.0)
+      {
+         streak++;
+         lastLossClock=(datetime)HistoryDealGetInteger(ticket,DEAL_TIME);
+      }
+      else
+      {
+         streak=0;
+      }
+   }
+
+   g_consecutiveLosses=streak;
+   g_lastLossCloseClock=lastLossClock;
+
+   if(streak>0)
+      Log("LOSS STREAK REBUILD | trailing consecutive losing closes="+
+          IntegerToString(streak)+
+          " | last losing close="+
+          TimeToString(lastLossClock,TIME_DATE|TIME_MINUTES));
 }
 
 //---------------------- Existing trade detection --------------------
@@ -9923,9 +10460,27 @@ bool PlacePersistentLayer(PersistentReadySetup &setup,
    if(!SpreadAllowed())
    {
       Log("SPREAD FILTER BLOCK | signal="+(string)setup.id+
-          " | current spread exceeds InpMaxSpreadPoints="+
-          IntegerToString(InpMaxSpreadPoints));
-      SetDeploymentFailure("spread filter: current spread exceeds InpMaxSpreadPoints",
+          " | current spread exceeds effective ceiling="+
+          DoubleToString(EffectiveMaxSpreadPoints(),1)+
+          " points"+
+          (InpAutoCalibrateSpreadCap
+             ?" (auto-calibrated: median x "+DoubleToString(InpSpreadCalibrationMultiplier,2)+")"
+             :" (static InpMaxSpreadPoints="+IntegerToString(InpMaxSpreadPoints)+")"));
+      SetDeploymentFailure("spread filter: current spread exceeds the effective cap",
+                           0,"","",true);
+      return false;
+   }
+
+   // Phase-1 drawdown gates. Stop distance is measured from the layer's own
+   // execution price to the setup's structural stop, so a LIMIT deeper in the
+   // zone is judged on its real risk, not on the zone's midpoint.
+   double gateStopDistance=MathAbs(p.execPrice-setup.structuralSL);
+
+   if(!EntryDrawdownGatesAllow(
+         gateStopDistance,
+         "PERSISTENT layer signal="+(string)setup.id))
+   {
+      SetDeploymentFailure("drawdown gate blocked this layer (see GUARD log)",
                            0,"","",true);
       return false;
    }
@@ -12780,6 +13335,14 @@ bool PlaceOneLayer(int direction,LayerPlan &p,int layerIndex,int totalLayers,lon
          IntegerToString(totalLayers)))
       return false;
 
+   if(!EntryDrawdownGatesAllow(
+         MathAbs(p.execPrice-g_commonSL),
+         "LEGACY layer "+
+         IntegerToString(layerIndex+1)+
+         "/"+
+         IntegerToString(totalLayers)))
+      return false;
+
    string comment="EZP2 "+IntegerToString((int)signalId)+" L"+IntegerToString(layerIndex+1)+"/"+IntegerToString(totalLayers);
    bool ok=false;
 
@@ -13250,6 +13813,16 @@ int OnInit()
    InitEzyJsonEventLog();
    g_accountUnitDivisor=ResolveAccountUnitDivisor();
    g_pipSize=StrategyPipSize();
+
+   // Reset the auto-calibrating spread guard so a re-init starts collecting
+   // fresh samples instead of enforcing a cap measured on an earlier symbol.
+   g_spreadCalCount=0;
+   g_spreadCalEffectiveCap=-1.0;
+   ArrayResize(g_spreadCalSamples,MathMax(20,InpSpreadCalibrationTicks));
+
+   // Rebuild the consecutive-loss streak from deal history, so a restart
+   // cannot forgive a losing run and reopen entries the cooldown blocks.
+   RebuildConsecutiveLossStreak();
 
    g_reportFromTime=TimeCurrent();
    g_reportWritten=false;
@@ -14092,6 +14665,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
       if(entry==DEAL_ENTRY_OUT || entry==DEAL_ENTRY_OUT_BY)
       {
          performanceReason="CLOSE";
+         RecordClosedDealForLossStreak(trans.deal);
       }
       else if(entry==DEAL_ENTRY_IN || entry==DEAL_ENTRY_INOUT)
       {
