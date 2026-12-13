@@ -92,10 +92,6 @@ def main():
         r = run("audit.py", "verify", "--in", chain)
         assert r.returncode == 1, "tamper not detected"
 
-        # live monitor degrades cleanly without PyMtApi5
-        r = run("live_monitor.py", "--once", "--out", os.path.join(td, "live.jsonl"))
-        assert r.returncode in (0, 3), (r.returncode, r.stderr)
-
     print("rnd self-check: PASS")
 
 

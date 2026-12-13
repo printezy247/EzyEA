@@ -52,7 +52,6 @@ stage, tags, broker/account/server.
 | `tools/review_gate.py` | Post-build performance review gate (human y/n; CI non-blocking) |
 | `tools/audit.py` | SHA-256 forward-chained tamper-evident JSONL log |
 | `tools/evidence_ledger.py` | SQLite immutable forensic ledger (`init`/`append`/`verify`/`query`) |
-| `tools/live_monitor.py` | Optional read-only PyMtApi5 stream from local MT5 terminal |
 | `tools/backtest_runner.py` | Headless MT5 Strategy Tester automation under Wine |
 | `tools/parameter_sweep.py` | Freqtrade-style hyperopt over EA input grids |
 | `server/webhook_receiver.py` | Zero-dep HTTP webhook for MT5 EAs via WebRequest() |
@@ -112,23 +111,6 @@ sample-gate pass/fail, verdict, then pauses for `y/n`. CI runs it with
 
 ---
 
-## Live monitoring & webhooks (optional)
-
-### Local MT5 API stream (read-only)
-```bash
-python3 rnd/tools/live_monitor.py \
-    --host 127.0.0.1 --port 8228 \
-    --symbol BTCUSD --magic 2475176 \
-    --out live_events.jsonl --poll-seconds 5
-```
-Requires the MtApi5 expert (`MtApi5.ex5`) on a chart in the local MT5 terminal
-(default WebSocket port 8228) plus `pip install websockets`. The Python client
-`PyMtApi5` is vendored at `rnd/vendor/PyMtApi5` (MIT, from vdemydiuk/mtapi) —
-no PYTHONPATH setup needed. Terminal-side install: copy `MtApi5.ex5` into the
-terminal's `MQL5/Experts/` and `MT5Connector.dll` (shipped as
-`MT5Connector5.dll` in the mtapi v2.1.0 MSI) into the Windows system DLL path.
-Exits code 3 cleanly when the expert is not attached. Feed `live_events.jsonl`
-to `analyze.py --events`.
 
 ### Webhook / REST server (MT5 EAs POST via WebRequest())
 ```bash
@@ -299,7 +281,7 @@ followed by the review gate and artifact upload.
 
 See `docs/RND_FINDINGS.md` for the full 13-repo verdict. Adopted patterns:
 tradememory-protocol (SHA-256 audit trail), EA31337 (Wine+MetaEditor compile),
-geraked/metatrader5 (report format), vdemydiuk/mtapi (live monitor),
+geraked/metatrader5 (report format),
 EarnForex/PositionSizer (margin-aware sizing), nyao_scalper_mt5 (signal scoring,
 on-chart dashboard), Opselon/NexusTradingForexBot (immutable ledger,
 forensic observability — pattern only, no proprietary code),

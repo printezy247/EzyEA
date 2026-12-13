@@ -43,7 +43,6 @@
 | Offline analyzer + self-contained HTML dashboard | `rnd/tools/analyze.py` | Done (any EA CSV + JSONL → `dashboard.html` + `summary.json`) |
 | MT5 HTML/XML report ingestion | `rnd/tools/ingest_mt5.py` | Done |
 | SHA-256 forward-chained audit log | `rnd/tools/audit.py` | Done (`append` / `verify`) |
-| Optional live MT5 monitor (PyMtApi5, read-only; client vendored at `rnd/vendor/PyMtApi5`) | `rnd/tools/live_monitor.py` | Done (exits code 3 without connection) |
 | Post-build review gate | `rnd/tools/review_gate.py` | Done (human y/n review; CI non-blocking) |
 | Generic EA event schema | `rnd/schema/EA_EVENT_SCHEMA.md` | Done |
 | Synthetic self-check | `rnd/tests/self_check.py` | Done (PASS) |
@@ -82,17 +81,6 @@ append --in events.jsonl --out chain.jsonl
 verify --in chain.jsonl
 ```
 Tamper-evident SHA-256 forward chain.
-
-### `python3 rnd/tools/live_monitor.py`
-```
---host 127.0.0.1 --port 8228 --symbol BTCUSD --magic 2475176 --out live.jsonl
-```
-Read-only PyMtApi5 stream from local MT5 terminal (MtApi5 expert on chart).
-Exits code 3 without connection. PyMtApi5 is vendored at
-`rnd/vendor/PyMtApi5` (MIT, vdemydiuk/mtapi) — only `pip install websockets`
-is needed. Terminal side: `MtApi5.ex5` into `MQL5/Experts/`,
-`MT5Connector.dll` (MSI name `MT5Connector5.dll`) into the Wine system DLL
-path; both are already installed in `~/.mt5`.
 
 ### `python3 rnd/tests/self_check.py`
 ```
@@ -140,7 +128,7 @@ From `docs/RND_FINDINGS.md` (13 repos reviewed):
 | 1 | mnemox-ai/tradememory-protocol | SHA-256 chained audit trail, outcome-weighted recall | `rnd/tools/audit.py` (MIT pattern, no broker keys) |
 | 2 | EA31337/EA31337 | MT4/MT5 framework, SET files, Wine+MetaEditor compile | CI compile toolchain + SET-file convention |
 | 3 | geraked/metatrader5 | Backtest-report format/columns | `rnd/tools/ingest_mt5.py` HTML/XML parsing |
-| 4 | vdemydiuk/mtapi | MT5 terminal bridge over WebSocket | `rnd/tools/live_monitor.py` (optional, read-only) |
+| 4 | vdemydiuk/mtapi | MT5 terminal bridge over WebSocket | (removed 2026-12-14; pattern only) |
 | 5 | EarnForex/PositionSizer | Risk-based lot calc, margin-aware sizing | Reference for position sizing logic |
 | 6 | elrizwiraswara/nyao_scalper_mt5 | Signal scoring, dead-market filter, restart-safe state, on-chart dashboard | MQL5 include library patterns |
 | 7 | Opselon/NexusTradingForexBot | FastAPI+SSE dashboard, immutable SQLite ledger, forensic bug ledger | **ADOPT PATTERNS ONLY** (proprietary — do not copy code) |
