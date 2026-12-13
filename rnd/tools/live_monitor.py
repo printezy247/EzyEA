@@ -7,10 +7,14 @@ MtApi5 expert attached to a chart into the generic EA event JSONL format
 read-only. Output fields match the generic schema: ts, symbol, magic, code, msg.
 
 Setup (on the machine running MT5):
-  1. Install MtApi5 from https://github.com/vdemydiuk/mtapi (see repo README).
-  2. Attach the MtApi5 EA to a chart, note the WebSocket port (default 8228).
-  3. Copy this repo's rnd/tools into that machine and install `websockets`.
-  4. Put PyMtApi5 on PYTHONPATH, then:
+  1. Install MtApi5 from https://github.com/vdemydiuk/mtapi (see repo README):
+     - Copy MtApi5.ex5 into MQL5/Experts/ of the terminal data folder.
+     - Copy MT5Connector.dll (shipped as MT5Connector5.dll in the MSI) into
+       the system DLL path the terminal resolves (Windows System32).
+  2. Attach the MtApi5 EA to any chart, note the WebSocket port (default 8228).
+  3. The Python client (PyMtApi5) is vendored at rnd/vendor/PyMtApi5 (MIT) —
+     no PYTHONPATH setup needed. Only `pip install websockets` is required.
+  4. Then:
      python3 live_monitor.py --host 127.0.0.1 --port 8228 \
          --symbol BTCUSD --magic 2475176 \
          --out live_events.jsonl --poll-seconds 5
@@ -25,11 +29,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import datetime, timezone
 
 try:
+    # Vendored copy ships with this repo (rnd/vendor/PyMtApi5, MIT).
+    _vendor = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           os.pardir, "vendor")
+    if _vendor not in sys.path:
+        sys.path.insert(0, _vendor)
     from PyMtApi5 import Mt5ApiClient  # type: ignore
     HAVE_MTAPI = True
 except Exception:
@@ -57,8 +67,18 @@ def main(argv=None):
               "No connection attempted (read-only tool).", file=sys.stderr)
         return 3
 
+    try:
+        client = Mt5ApiClient(args.host, args.port)
+        client.connect()
+    except Exception as exc:
+        print(f"Cannot connect to MtApi5 expert at {args.host}:{args.port}: {exc}\n"
+              "Attach the MtApi5 EA to a chart in the MT5 terminal (default "
+              "port 8228) and try again. Offline ingest path unaffected.",
+              file=sys.stderr)
+        return 3
+
     seen = set()
-    with Mt5ApiClient(args.host, args.port) as client, \
+    with client, \
          open(args.out, "a", encoding="utf-8") as fo:
         while True:
             try:
