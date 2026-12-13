@@ -214,9 +214,36 @@ which matches the figure in the input comment block.
 
 ## 11. Local compile without CI
 
-`act` needs Docker, and Docker needs the sandbox off (the default sandbox
-denies the socket even though the `docker` group is correct). Compile
-directly with the same image CI uses:
+**Compile order: local MT5 MetaEditor first, docker fallback.**
+
+### Method 1 (preferred) — local MT5 app via Wine
+
+If the MT5 app is installed at `~/.mt5` (portable Wine prefix), compile with
+its own MetaEditor — no docker needed, and it uses the same terminal that
+runs the EA:
+
+```bash
+mkdir -p "$TMPDIR/cisrc-local/MQL5"
+cp src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5 "$TMPDIR/cisrc-local/MQL5/"
+chmod -R 777 "$TMPDIR/cisrc-local"
+WINEPREFIX="$HOME/.mt5" timeout 150 wine \
+  "C:\Program Files\MetaTrader 5\MetaEditor64.exe" \
+  /compile:"Z:\\tmp\\claude-1000\\cisrc-local\\MQL5\\EzyMap_V3_190_REFINED_BTCUSD.mq5" \
+  /log
+```
+
+Notes:
+- Run with the sandbox off — Wine needs the real filesystem and display.
+- `Z:` maps the Linux root; adjust the staged path after `Z:` if `$TMPDIR`
+  differs (`echo $TMPDIR`).
+- Success check: the `.log` next to the source ends with
+  `Result: 0 errors, 0 warnings`. The `.ex5` appears next to the `.mq5`.
+- Verified 2026-12-14: 0 errors, 0 warnings, ~25 s.
+
+### Method 2 (fallback) — docker image CI uses
+
+Only if `~/.mt5/drive_c/Program Files/MetaTrader 5/MetaEditor64.exe` is
+missing (and `docker` daemon is reachable — needs the sandbox off):
 
 ```bash
 mkdir -p /tmp/cisrc/MQL5
