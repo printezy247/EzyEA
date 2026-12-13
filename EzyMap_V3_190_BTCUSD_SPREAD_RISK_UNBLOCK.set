@@ -1,0 +1,44 @@
+; EzyMap Scalp Mastery V3.190 BTCUSD - spread/risk unblock for tester runs.
+; Load this ON TOP of EzyMap_V3_190_BTCUSD_STAGE0_BASELINE.set.
+;
+; WHY THIS EXISTS
+; A BTCUSD Strategy Tester run with the stock inputs produced ZERO entries.
+; Two FX-tuned defaults were responsible, both measured on an Elev8-Demo2 feed
+; (BTCUSD, H1, 2026.12.01-12.12, deposit 500):
+;
+;   1. SPREAD FILTER - 23,539 blocked retries. InpMaxSpreadPoints=120 is a raw
+;      point ceiling tuned for FX/metals (~12 pips). BTCUSD quoted bid 59037.19
+;      / ask 59062.46 = 25.27 price = 2527 points at digits=2. No quote passed.
+;
+;   2. RISK GUARD - 87,359 refusals. BTCUSD contract is 100 BTC/lot, so the
+;      120-price preset stop loses ~$12,000 per lot. The 0.01 broker minimum
+;      therefore risks ~$120, which is 24% of a $500 deposit against the 5%
+;      InpConfidenceLotRiskGuardPct cap.
+;
+; The EA now self-calibrates the spread cap from the symbol's own observed
+; spread (InpAutoCalibrateSpreadCap, ported from the V2.2 BTCUSD line and the
+; V3_116/V3_126 BTCUSD builds, which the V3.190 port had dropped). That clears
+; blocker 1 with no static number to maintain.
+;
+; Blocker 2 needs a decision, because it is a real risk limit and not a bug:
+;   a) raise the tester deposit to ~2400+ so 0.01 lot fits inside the 5% cap,
+;      which changes nothing about live risk; or
+;   b) enable InpAllowStandardMinimumLotFallback below, which lets the broker
+;      minimum through under its own ceiling.
+;
+; This file takes route (b) so the run reproduces the exact $500 scenario that
+; produced zero entries.
+;
+; RISK NOTE: 0.01 lot on a $500 deposit risks ~24% of equity per trade. That is
+; deliberate for a $500 tester run and is NOT a live recommendation. On a funded
+; account leave InpAllowStandardMinimumLotFallback=false and size the deposit so
+; the 5% guard is satisfiable.
+;
+InpAutoCalibrateSpreadCap=true
+InpSpreadCalibrationTicks=100
+InpSpreadCalibrationMultiplier=3.0
+InpSpreadCalibrationCeilingPoints=0
+InpAllowStandardMinimumLotFallback=true
+InpStandardMinimumLotMaxRiskPct=30.0
+InpStandardMinimumLotMaxMarginPct=25.0
+InpConfidenceLotRiskGuardPct=5.0

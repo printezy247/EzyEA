@@ -5,6 +5,9 @@ rnd/out/
 __pycache__/
 *.log
 
+# Local MetaEditor/Wine compile staging (scratch, never commit)
+.compile_stage/
+
 # Local dev environment (never commit)
 .venv/
 venv/

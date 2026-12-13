@@ -174,5 +174,58 @@ in rough priority order:
    exists; it skips cleanly otherwise, but wiring the review gate to a
    cached reference run would make it meaningful on PRs.
 
+## 10. Phase-1 drawdown gates (wired 2026-12-13)
+
+Three optional gates in `src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5`. All
+default OFF, so an unmodified `.set` behaves exactly as before.
+
+| Input | Default | Effect |
+|---|---|---|
+| `InpUseCostGate` | false | Block an entry whose round-trip cost (spread + `InpCostGateSlippagePoints`) exceeds `InpCostGateMaxPctOfStop` of its stop distance |
+| `InpUseSpreadRegimeGate` | false | Block entries when spread exceeds calibrated median x `InpSpreadRegimeGateMultiplier`. Needs `InpAutoCalibrateSpreadCap=true` |
+| `InpUseConsecutiveLossCooldown` | false | After `InpMaxConsecutiveLosses` losing closes in a row, pause entries for `InpLossCooldownMinutes` |
+
+Enforced on all three entry paths (`PlacePersistentLayer`, `PlaceOneLayer`,
+`SubmitDirectZeroConfMarket`) via `EntryDrawdownGatesAllow()`, after the
+spread filter and before submission.
+
+**Two invariants to preserve when editing:**
+
+1. Every gate fails OPEN on missing data — no readable tick, zero stop
+   distance, or median not yet calibrated. A data gap must never lock
+   trading out.
+2. The loss streak is rebuilt from deal history in `OnInit()` by
+   `RebuildConsecutiveLossStreak()`. Removing that rebuild means a terminal
+   restart forgives a losing run and reopens entries the cooldown exists to
+   block.
+
+Blocks log `GUARD COST GATE`, `GUARD SPREAD REGIME` or `GUARD LOSS COOLDOWN`.
+`EzyEventCode()` maps these to `GUARD_COST_GATE`, `GUARD_SPREAD_REGIME` and
+`GUARD_LOSS_COOLDOWN`, so the R&D analyzer counts them as guard blocks.
+
+Cost-gate arithmetic check (BTCUSD, digits=2, 120-price stop, 2527-point
+spread, 100-point slippage): cost is 21.67% of the stop against a 25% limit,
+which matches the figure in the input comment block.
+
+## 11. Local compile without CI
+
+`act` needs Docker, and Docker needs the sandbox off (the default sandbox
+denies the socket even though the `docker` group is correct). Compile
+directly with the same image CI uses:
+
+```bash
+mkdir -p /tmp/cisrc/MQL5
+cp src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5 /tmp/cisrc/MQL5/
+chmod -R 777 /tmp/cisrc
+docker run --rm --security-opt seccomp=unconfined --ipc=host \
+  --shm-size=512m -e XDG_RUNTIME_DIR=/tmp -v /tmp/cisrc:/src \
+  psyb0t/mql-compiler:latest --text --werror \
+  /src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5
+```
+
+Success prints `OK   MQL5/....mq5 -> MQL5/....ex5 (0 warnings)`. The image
+caches the Wine prefix and MetaEditor install on first run (about 90 s),
+then compiles in seconds. `.compile_stage/` is gitignored local scratch.
+
 When you implement any of these, update this AGENTS.md and `rnd/README.md`,
 then commit per git policy.
