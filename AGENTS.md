@@ -43,7 +43,7 @@
 | Offline analyzer + self-contained HTML dashboard | `rnd/tools/analyze.py` | Done (any EA CSV + JSONL → `dashboard.html` + `summary.json`) |
 | MT5 HTML/XML report ingestion | `rnd/tools/ingest_mt5.py` | Done |
 | SHA-256 forward-chained audit log | `rnd/tools/audit.py` | Done (`append` / `verify`) |
-| Optional live MT5 monitor (PyMtApi5, read-only) | `rnd/tools/live_monitor.py` | Done (exits code 3 without client) |
+| Optional live MT5 monitor (PyMtApi5, read-only; client vendored at `rnd/vendor/PyMtApi5`) | `rnd/tools/live_monitor.py` | Done (exits code 3 without connection) |
 | Post-build review gate | `rnd/tools/review_gate.py` | Done (human y/n review; CI non-blocking) |
 | Generic EA event schema | `rnd/schema/EA_EVENT_SCHEMA.md` | Done |
 | Synthetic self-check | `rnd/tests/self_check.py` | Done (PASS) |
@@ -87,7 +87,12 @@ Tamper-evident SHA-256 forward chain.
 ```
 --host 127.0.0.1 --port 8228 --symbol BTCUSD --magic 2475176 --out live.jsonl
 ```
-Read-only PyMtApi5 stream from local MT5 terminal (MtApi5 expert on chart). Exits code 3 without client.
+Read-only PyMtApi5 stream from local MT5 terminal (MtApi5 expert on chart).
+Exits code 3 without connection. PyMtApi5 is vendored at
+`rnd/vendor/PyMtApi5` (MIT, vdemydiuk/mtapi) — only `pip install websockets`
+is needed. Terminal side: `MtApi5.ex5` into `MQL5/Experts/`,
+`MT5Connector.dll` (MSI name `MT5Connector5.dll`) into the Wine system DLL
+path; both are already installed in `~/.mt5`.
 
 ### `python3 rnd/tests/self_check.py`
 ```

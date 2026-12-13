@@ -121,7 +121,14 @@ python3 rnd/tools/live_monitor.py \
     --symbol BTCUSD --magic 2475176 \
     --out live_events.jsonl --poll-seconds 5
 ```
-Requires `PyMtApi5` (vdemydiuk/mtapi) + MtApi5 expert on a chart. Exits code 3 cleanly without the client. Feed `live_events.jsonl` to `analyze.py --events`.
+Requires the MtApi5 expert (`MtApi5.ex5`) on a chart in the local MT5 terminal
+(default WebSocket port 8228) plus `pip install websockets`. The Python client
+`PyMtApi5` is vendored at `rnd/vendor/PyMtApi5` (MIT, from vdemydiuk/mtapi) —
+no PYTHONPATH setup needed. Terminal-side install: copy `MtApi5.ex5` into the
+terminal's `MQL5/Experts/` and `MT5Connector.dll` (shipped as
+`MT5Connector5.dll` in the mtapi v2.1.0 MSI) into the Windows system DLL path.
+Exits code 3 cleanly when the expert is not attached. Feed `live_events.jsonl`
+to `analyze.py --events`.
 
 ### Webhook / REST server (MT5 EAs POST via WebRequest())
 ```bash
