@@ -53,6 +53,7 @@ stage, tags, broker/account/server.
 | `tools/audit.py` | SHA-256 forward-chained tamper-evident JSONL log |
 | `tools/evidence_ledger.py` | SQLite immutable forensic ledger (`init`/`append`/`verify`/`query`) |
 | `tools/backtest_runner.py` | Headless MT5 Strategy Tester automation under Wine |
+| `tools/agent_run.py` | Agent one-shot: compile → backtest → ingest → analyze → review |
 | `tools/parameter_sweep.py` | Freqtrade-style hyperopt over EA input grids |
 | `server/webhook_receiver.py` | Zero-dep HTTP webhook for MT5 EAs via WebRequest() |
 | `server/webhook_receiver_fastapi.py` | FastAPI/OpenAPI variant (`pip install fastapi uvicorn`) |

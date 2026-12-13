@@ -12,9 +12,10 @@
 - **CI:** `.github/workflows/ci.yml` compiles every `.mq5` with real MetaEditor (Wine, `psyb0t/mql-compiler`).
 - **Git policy (adopted):**
   1. Commit after every review / fix / build unless asked otherwise.
-  2. Verify locally with `act` before pushing — `act` is the gate; skip remote `gh`/CI checks.
+  2. Verify locally with `act` before pushing — `act` is the gate; skip
+     remote `gh`/CI/Actions checks entirely (do not poll PR checks).
   3. Squash merge all PRs.
-  4. Delete all feature branches back to `main` after merge.
+  4. Delete all feature branches back to `main` after merge (local + remote).
   5. Report completion with the refined file list.
 
 ---
@@ -68,6 +69,21 @@ Outputs `rnd/out/dashboard.html` (open in browser) + `rnd/out/summary.json`.
 report.html|report.csv|report.xml -o stage0.json
 ```
 MT5 Strategy Tester HTML/XML → normalized JSON for `analyze.py --normalized`.
+
+### `python3 rnd/tools/agent_run.py` — agent one-shot loop
+```
+--ea src/MQL5/EzyMap_V3_190_REFINED_BTCUSD.mq5
+--from 2026.12.09 --to 2026.12.14   (any date range)
+--symbol BTCUSD --timeframe H1 --deposit 10000
+--out rnd/out/agent                 [--set-file X.set] [--skip-compile]
+```
+Runs the whole review loop headless: **compile (MetaEditor under Wine) →
+Strategy Tester backtest (tester.ini + /config:) → ingest → analyze
+(dashboard + summary.json) → review gate**. Run with the sandbox off
+(Wine). Requires the MT5 terminal to be closed (single-instance guard,
+exit 4). Exit codes: 0 OK, 2 prerequisites missing, 3 timeout, 4 terminal
+running, 5 compile failed, 6 no reports, 7 analyze failed. An agent doing
+EA work should run this instead of asking the user to open MT5.
 
 ### `python3 rnd/tools/review_gate.py`
 ```
