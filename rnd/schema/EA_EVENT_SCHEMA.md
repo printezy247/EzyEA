@@ -74,5 +74,4 @@ EA emits JSONL events  ──►  analyze.py --events events.jsonl --csv report.
                                   audit.py verify --in chain.jsonl   (tamper detection)
 ```
 
-The same schema is consumed by `rnd/tools/live_monitor.py` (PyMtApi5 stream from a
-local MT5 terminal) and `rnd/tools/ingest_mt5.py` (MT5 HTML/XML → normalized JSON).
+The same schema is consumed by `rnd/tools/ingest_mt5.py` (MT5 HTML/XML → normalized JSON).

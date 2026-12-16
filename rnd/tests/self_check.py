@@ -77,6 +77,47 @@ def main():
         n = json.load(open(norm))
         assert len(n["trades"]) == 40, len(n["trades"])
 
+        # MT5 writes HTML reports as UTF-16LE; only Deals "out" rows are
+        # closed trades (entries and the balance row must not be counted).
+        html_path = os.path.join(td, "report.html")
+        report = """<html><body><table><tr><td>Settings</td></tr></table>
+        <table>
+        <tr><td>Orders</td></tr>
+        <tr><th>Open Time</th><th>Order</th><th>Type</th><th>Volume</th></tr>
+        <tr><td>2026.12.11 00:05</td><td>2</td><td>buy</td><td>1 / 1</td></tr>
+        <tr><td>Deals</td></tr>
+        <tr><th>Time</th><th>Deal</th><th>Symbol</th><th>Type</th><th>Direction</th>
+            <th>Volume</th><th>Price</th><th>Order</th><th>Commission</th><th>Swap</th>
+            <th>Profit</th><th>Balance</th></tr>
+        <tr><td>2026.12.11 00:05</td><td>1</td><td>BTCUSD</td><td>balance</td><td></td>
+            <td></td><td></td><td></td><td></td><td></td><td>10 000.00</td><td>10 000.00</td></tr>
+        <tr><td>2026.12.11 00:05</td><td>2</td><td>BTCUSD</td><td>buy</td><td>in</td>
+            <td>1.00</td><td>0.00</td><td>2</td><td>0.00</td><td>0.00</td><td>0.00</td><td>10 000.00</td></tr>
+        <tr><td>2026.12.11 01:05</td><td>5</td><td>BTCUSD</td><td>sell</td><td>out</td>
+            <td>1.00</td><td>0.00</td><td>2</td><td>0.00</td><td>0.00</td><td>-20.27</td><td>9 979.73</td></tr>
+        <tr><td>2026.12.11 02:05</td><td>6</td><td>BTCUSD</td><td>sell</td><td>out</td>
+            <td>2.00</td><td>0.00</td><td>3</td><td>0.00</td><td>0.00</td><td>45.50</td><td>10 025.23</td></tr>
+        </table></body></html>"""
+        open(html_path, "wb").write(report.encode("utf-16"))
+        html_norm = os.path.join(td, "norm_html.json")
+        r = run("ingest_mt5.py", html_path, "-o", html_norm)
+        assert r.returncode == 0, r.stderr
+        h = json.load(open(html_norm))
+        assert len(h["trades"]) == 2, h["trades"]
+        assert [t["pnl"] for t in h["trades"]] == [-20.27, 45.5], h["trades"]
+        assert h["trades"][0]["direction"] == "SELL", h["trades"][0]
+
+        # an empty backtest must still render a dashboard, not crash
+        empty_csv = os.path.join(td, "empty.csv")
+        open(empty_csv, "w", encoding="utf-8").write(
+            "SetupID,Direction,Confidence,NetProfit,EntryLots,ProfitCapturePct\n")
+        empty_out = os.path.join(td, "empty_out")
+        r = run("analyze.py", "--csv", empty_csv, "--out", empty_out)
+        assert r.returncode == 0, r.stderr
+        assert "Traceback" not in r.stderr, r.stderr
+        assert "<html" in open(os.path.join(empty_out, "dashboard.html"),
+                               encoding="utf-8").read()
+
         # audit chain
         chain = os.path.join(td, "chain.jsonl")
         r = run("audit.py", "append", "--in", ev_path, "--out", chain)
@@ -92,9 +133,12 @@ def main():
         r = run("audit.py", "verify", "--in", chain)
         assert r.returncode == 1, "tamper not detected"
 
-        # live monitor degrades cleanly without PyMtApi5
-        r = run("live_monitor.py", "--once", "--out", os.path.join(td, "live.jsonl"))
-        assert r.returncode in (0, 3), (r.returncode, r.stderr)
+        # review gate must not crash (it exits 1 by design in --no-input mode)
+        r = run("review_gate.py", "--csv", csv_path, "--out", out,
+                "--ea-name", "SelfCheck", "--no-input")
+        assert r.returncode == 1, (r.returncode, r.stderr)
+        assert "Traceback" not in r.stderr, r.stderr
+        assert "Dashboard:" in r.stdout, r.stdout
 
     print("rnd self-check: PASS")
 
