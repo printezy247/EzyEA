@@ -44,13 +44,16 @@ import argparse
 import glob
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-# EA writes its CSV report with FILE_COMMON.
+# EA writes its CSV report with FILE_COMMON. The EA names its own file
+# (EzyMap_*_Report_<SYMBOL>_<YYYYMMDD>_<HHMM>.csv), so match any CSV.
 COMMON_FILES_CANDIDATES = (
+    "*.csv",
     "*_Report.csv",
     "*_Report_*.csv",
     "EzyMap_*Report*.csv",
@@ -128,7 +131,7 @@ def write_tester_ini(mt5_dir: Path, args, ea_stem: str,
         else args.deposit
     lines = [
         "[Tester]",
-        f"Expert=Experts\\{ea_stem}.ex5",
+        f"Expert={ea_stem}.ex5",
         f"Symbol={args.symbol}",
         f"Period={args.timeframe}",
         f"FromDate={args.from_date}",
@@ -270,39 +273,62 @@ def run_backtest(argv=None) -> int:
     env = dict(os.environ)
     env["WINEPREFIX"] = os.path.expanduser(args.wineprefix)
     print(f"Launching: {' '.join(wine_cmd)}  (cwd={mt5_dir})")
+    # Send Wine's chatter to a log file, never a pipe: a PIPE nobody drains
+    # fills at 64 KB and blocks the terminal before the tester ever runs.
+    out_dir_early = Path(args.out)
+    out_dir_early.mkdir(parents=True, exist_ok=True)
+    wine_log = out_dir_early / "wine.log"
+    log_fh = open(wine_log, "w", encoding="utf-8", errors="replace")
     proc = subprocess.Popen(wine_cmd, cwd=str(mt5_dir), env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, bufsize=1)
+                            stdout=log_fh, stderr=subprocess.STDOUT,
+                            text=True, start_new_session=True)
+
+    def report_written() -> bool:
+        return bool(glob.glob(os.path.join(str(mt5_dir),
+                                           args.report_name + "*.htm*")))
 
     status = 0
     deadline = time.time() + args.timeout_minutes * 60
     heartbeat = time.time() + 30
     try:
         while time.time() < deadline and proc.poll() is None:
+            # ShutdownTerminal is unreliable under Wine (the launcher often
+            # lingers), so the report appearing is the real completion signal.
+            if report_written():
+                print("Tester report written — MT5 finished.", flush=True)
+                time.sleep(5.0)  # grace period for the Common\Files CSV flush
+                break
             if time.time() > heartbeat:
                 print(f"... tester still running "
                       f"({int(deadline - time.time())}s left)", flush=True)
                 heartbeat = time.time() + 30
             time.sleep(3.0)
 
-        if proc.poll() is None:
+        if proc.poll() is None and not report_written():
             print("Backtest timed out — terminating MT5.", file=sys.stderr)
             status = 3
-            proc.terminate()
+        if proc.poll() is None:
+            # Kill the whole session: wineserver keeps the launcher alive
+            # even after the terminal itself has shut down.
             try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                 proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-
-        try:
-            out, _ = proc.communicate(timeout=5)
-            if out and out.strip():
-                print("Wine/MT5 output (tail):\n" + out[-2000:])
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            except (subprocess.TimeoutExpired, ProcessLookupError, OSError):
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    proc.kill()
     finally:
         if proc.poll() is None:
             proc.kill()
+        log_fh.close()
+
+    try:
+        tail = wine_log.read_text(encoding="utf-8", errors="replace")[-2000:]
+        if tail.strip():
+            print("Wine/MT5 output (tail):\n" + tail)
+    except OSError:
+        pass
 
     # Collect outputs: MT5 HTML report next to the terminal + EA CSV in
     # Common\Files. Give slow flushes a short grace period.

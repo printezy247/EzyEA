@@ -166,6 +166,19 @@ def render_html(stages: dict[str, dict], ev: dict | None, title: str) -> str:
     cards = []
     for name, d in stages.items():
         m = d["metrics"]
+        # A stage with no trades returns a short metrics dict (trades/verdict
+        # only), so every other field needs a default — an empty backtest
+        # must still render a dashboard instead of crashing.
+        if not m.get("trades"):
+            cards.append(f"""
+        <div class="card">
+          <h2>{html.escape(name)}</h2>
+          <div class="grid">
+            <div><span>Trades</span><b>0</b></div>
+            <div><span>Verdict</span><b>{html.escape(str(m.get('verdict', 'NO DATA')))}</b></div>
+          </div>
+        </div>""")
+            continue
         cards.append(f"""
         <div class="card">
           <h2>{html.escape(name)}</h2>

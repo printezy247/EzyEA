@@ -53,7 +53,7 @@ def run_analyze(args) -> dict:
         return json.load(f)
 
 
-def print_summary(summary: dict, ea_name: str) -> None:
+def print_summary(summary: dict, ea_name: str, out: str) -> None:
     stages = summary.get("stages", {}) or {}
     events = summary.get("events")
     print("=" * 60)
@@ -76,8 +76,8 @@ def print_summary(summary: dict, ea_name: str) -> None:
         for code, count in sorted((events.get("by_code") or {}).items()):
             print(f"  {code}: {count}")
     print("=" * 60)
-    print(f"Dashboard: {args.out}/dashboard.html")
-    print(f"Summary:   {args.out}/summary.json")
+    print(f"Dashboard: {out}/dashboard.html")
+    print(f"Summary:   {out}/summary.json")
 
 
 def confirm_review(prompt: str, non_interactive: bool) -> bool:
@@ -107,7 +107,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     summary = run_analyze(args)
-    print_summary(summary, args.ea_name)
+    print_summary(summary, args.ea_name, args.out)
 
     if not confirm_review(args.prompt, args.no_input):
         return 1
