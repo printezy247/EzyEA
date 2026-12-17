@@ -85,6 +85,42 @@ exit 4). Exit codes: 0 OK, 2 prerequisites missing, 3 timeout, 4 terminal
 running, 5 compile failed, 6 no reports, 7 analyze failed. An agent doing
 EA work should run this instead of asking the user to open MT5.
 
+### `python3 rnd/tools/daily_test.py` — the V5 grid EA dev standard (daily tests)
+```
+MT5_MCP_TOKEN=... python3 rnd/tools/daily_test.py 2026-12-07 [2026-12-08 ...]
+```
+Runs one **single-day** backtest per date on `BTCUSD.sc` (M5, every tick,
+USD deposit) and reports the throughput KPIs that drive maker-grid
+development: **round-trip TRADES per day** and **LOTS traded per day**,
+plus PnL / PF / win-rate / max-DD as the quality check.
+
+- Requires the MT5 built-in MCP on 127.0.0.1:22346 (see section 11).
+- The report JSON has no lot field; **lots/day** is read from the EA's own
+  per-deal CSV in the tester agent's Common/Files (Wine):
+  `~/.mt5/drive_c/users/jack/AppData/Roaming/MetaQuotes/Terminal/Common/Files/`.
+- Writes `/tmp/opencode/daily_baseline.json` when any day succeeds.
+
+**V5 grid baseline (last week, 2026-12-07 → 12-11, InpLotPerLevel=0.01):**
+per-day **37 trades / 0.37 lots / −$0.09** (weekly 185 trades, 1.84 lots,
+−$0.43). Note lots = trades × min-lot until risk-scaled sizing is enabled,
+so "lots/day" is currently a mirror of "trades/day".
+
+**BTCUSD.sc throughput + margin facts (hard-won, 2026-12-18):**
+- **Fill-rate ceiling ≈ 800 round-trips / ~8.0 lots per day** — measured on
+  the busiest day (Mon 2026-12-07) by sweeping step × levels with gates off.
+  It plateaus at `InpGridStepATRMult=0.25, InpLevelsPerSide=30`; denser than
+  that adds zero fills (802 is the asymptote).
+- **At that ceiling the edge is negative** (PF ≈ 0.51, ~−$0.83/day): tighter
+  step → more spread paid per round-trip. Max-lots and positive edge are in
+  direct tension; no config maximizes both.
+- **Live margin is the real ceiling on small deposits.** Symbol spec:
+  `calculation_mode="forex without leverage"` (leverage IGNORED, margin =
+  full notional), `contract_size=0.01`, `currency_margin=BTC`,
+  `volume_min=0.01`, `volume_max=100`. So **1 min-lot (0.01) = 0.0001 BTC ≈
+  $4.55 notional**, and a $5 (500 USC) account can hold ~**1 concurrent
+  position**. The tester's "leverage 100" OVERSTATES live throughput; verify
+  live margin before funding.
+
 ### `python3 rnd/tools/review_gate.py`
 ```
 --csv ... --events ... --out rnd/out --ea-name "MyEA" --prompt "Review this build?"

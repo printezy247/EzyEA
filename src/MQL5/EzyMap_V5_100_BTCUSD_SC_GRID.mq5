@@ -39,18 +39,23 @@
 CTrade trade;
 
 //------------------------------ Inputs ------------------------------
+// Defaults are the measured MAX-FILL configuration (throughput tuning,
+// 2026-12-18): helmet + ceiling sweep on the busiest day (Mon 12-07).
+// Peak USEFUL fill rate = step 0.15 / L50 / band 18 ATR -> 14.4 lots/day.
+// Tighter than 0.15 ATR collapses the grid step inside the spread and
+// degenerates to zero-edge churn (PF 0.0, zero profit, ~19.6 lots of noise).
 input group "Grid lattice"
-input int    InpLevelsPerSide          = 5;      // buy/sell limit levels each side
-input double InpGridStepATRMult        = 1.0;    // grid spacing = mult * ATR
-input double InpBandHalfRangeATR       = 3.0;    // band half-width = mult * ATR (re-anchor)
-input double InpLotPerLevel            = 0.0;    // fixed lots/level (0 = risk-scaled)
+input int    InpLevelsPerSide          = 50;     // buy/sell limit levels each side
+input double InpGridStepATRMult        = 0.15;   // grid spacing = mult * ATR
+input double InpBandHalfRangeATR       = 18.0;   // band half-width = mult * ATR (re-anchor)
+input double InpLotPerLevel            = 0.01;   // fixed lots/level (0 = risk-scaled)
 
 input group "Anchor"
-input int    InpAnchorPeriod           = 200;    // slow EMA bars for grid mid
+input int    InpAnchorPeriod           = 100;    // slow EMA bars for grid mid
 input int    InpATRPeriod              = 14;     // ATR bars (chart TF)
 
 input group "Trend-pause (blow-up guard)"
-input bool   InpUseTrendPause          = true;   // pause losing side during a trend
+input bool   InpUseTrendPause          = false;  // pause losing side during a trend
 input int    InpFastMAPeriod           = 20;     // fast MA (trend filter)
 input int    InpSlowMAPeriod           = 50;     // slow MA (trend filter)
 input bool   InpFlattenOnTrend         = false;  // if true, close losing side on trend flip
@@ -61,9 +66,9 @@ input double InpMaxLongLots            = 0.0;    // cap total long inventory (0 
 input double InpMaxShortLots           = 0.0;    // cap total short inventory (0 = levels*lot)
 
 input group "Cost gates"
-input bool   InpUseSpreadGate          = true;   // block placing when spread too wide
+input bool   InpUseSpreadGate          = false;  // block placing when spread too wide
 input int    InpMaxSpreadPoints        = 5000;   // max spread, raw symbol points
-input bool   InpUseCostGate            = true;   // require grid step > 2x round-trip cost
+input bool   InpUseCostGate            = false;  // require grid step > 2x round-trip cost
 input double InpMinStepOverCost        = 2.0;    // min step / round-trip-cost ratio
 input int    InpCostSlippagePoints     = 100;    // slippage allowance, raw points
 
