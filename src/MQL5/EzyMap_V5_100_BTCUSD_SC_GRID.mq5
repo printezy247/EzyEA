@@ -1,0 +1,632 @@
+//+------------------------------------------------------------------+
+//|                                  EzyMap_V5_100_BTCUSD_SC_GRID.mq5 |
+//|                                                                  |
+//| EzyMap "maker grid" — a two-sided limit-order lattice on          |
+//| BTCUSD.sc (VantageMarkets-Live 11, cent account).                 |
+//|                                                                  |
+//| Why a grid, not taker scalping (HFT research conclusion):          |
+//|   * taker scalping pays ~2.7 bps round-trip on BTCUSD — every     |
+//|     micro-signal tested on 9y 1m data went net-negative;          |
+//|   * a maker grid earns the range instead: resting limits fill     |
+//|     without crossing the spread, and take-profit nets at the      |
+//|     ADJACENT level rather than paying taker cost.                 |
+//|                                                                  |
+//| Design (adapted from hummingbot's position_executor triple-       |
+//| barrier + Avellaneda inventory skew, per RND_FINDINGS.md):         |
+//|   * anchor  = slow EMA of close (re-centres the band when price   |
+//|               drifts past InpBandHalfRangeATR x ATR);             |
+//|   * lattice = InpLevelsPerSide BUY_LIMITs below the band and      |
+//|               SELL_LIMITs above, spaced InpGridStepATRMult x ATR; |
+//|   * each resting limit carries SL and TP exactly one grid step     |
+//|               out, so a fill harvests one step and a stop caps     |
+//|               the loss at one step (triple-barrier, fixed steps); |
+//|   * trend-pause: a fast/slow MA filter flips the losing side      |
+//|               OFF during a trend (classic grid blow-up guard);    |
+//|   * inventory caps bound one-directional accumulation.            |
+//|                                                                  |
+//| Cost gates are ON by default (unlike V3.190): the step must       |
+//| exceed 2x round-trip cost or the lattice is pointless.            |
+//|                                                                  |
+//| R&D: emits the generic event schema + a V3.190-shaped CSV so      |
+//| rnd/tools/{ingest_mt5,analyze,review_gate}.py consume it          |
+//| unchanged.                                                       |
+//+------------------------------------------------------------------+
+#property copyright "EzyMap"
+#property version   "5.100"
+#property description "Maker grid — two-sided limit lattice, trend-paused, cost-gated."
+
+#include <Trade\Trade.mqh>
+CTrade trade;
+
+//------------------------------ Inputs ------------------------------
+input group "Grid lattice"
+input int    InpLevelsPerSide          = 5;      // buy/sell limit levels each side
+input double InpGridStepATRMult        = 1.0;    // grid spacing = mult * ATR
+input double InpBandHalfRangeATR       = 3.0;    // band half-width = mult * ATR (re-anchor)
+input double InpLotPerLevel            = 0.0;    // fixed lots/level (0 = risk-scaled)
+
+input group "Anchor"
+input int    InpAnchorPeriod           = 200;    // slow EMA bars for grid mid
+input int    InpATRPeriod              = 14;     // ATR bars (chart TF)
+
+input group "Trend-pause (blow-up guard)"
+input bool   InpUseTrendPause          = true;   // pause losing side during a trend
+input int    InpFastMAPeriod           = 20;     // fast MA (trend filter)
+input int    InpSlowMAPeriod           = 50;     // slow MA (trend filter)
+input bool   InpFlattenOnTrend         = false;  // if true, close losing side on trend flip
+
+input group "Risk / inventory"
+input double InpRiskPctPerLevel        = 0.5;    // % of balance risked per level (if lots=0)
+input double InpMaxLongLots            = 0.0;    // cap total long inventory (0 = levels*lot)
+input double InpMaxShortLots           = 0.0;    // cap total short inventory (0 = levels*lot)
+
+input group "Cost gates"
+input bool   InpUseSpreadGate          = true;   // block placing when spread too wide
+input int    InpMaxSpreadPoints        = 5000;   // max spread, raw symbol points
+input bool   InpUseCostGate            = true;   // require grid step > 2x round-trip cost
+input double InpMinStepOverCost        = 2.0;    // min step / round-trip-cost ratio
+input int    InpCostSlippagePoints     = 100;    // slippage allowance, raw points
+
+input group "Reporting"
+input bool   InpPrintExecutionLog      = true;
+input bool   InpEzyJsonEventLog        = true;
+input string InpEzyJsonEventLogPrefix  = "EzyMap_V5_100_GRID_Events";
+input bool   InpWriteCSVReport         = true;
+input string InpCSVReportPrefix        = "EzyMap_V5_100_GRID_Report";
+
+input ulong  InpMagicNumber            = 2475205;
+
+//------------------------------ Globals ------------------------------
+int    g_anchorHandle = INVALID_HANDLE;   // slow EMA
+int    g_fastHandle   = INVALID_HANDLE;   // fast MA
+int    g_slowHandle   = INVALID_HANDLE;   // slow MA
+int    g_atrHandle    = INVALID_HANDLE;
+
+double g_atrPrice   = 0.0;
+double g_anchor     = 0.0;   // current grid mid
+double g_step       = 0.0;   // grid step in price
+bool   g_gridBuilt  = false;
+
+datetime g_lastBarTime = 0;
+bool     g_trendPauseLong  = false;  // pause BUY side (downtrend)
+bool     g_trendPauseShort = false;  // pause SELL side (uptrend)
+
+long   g_fillSeq = 0;
+
+int  g_jsonHandle = INVALID_HANDLE;
+int  g_csvHandle  = INVALID_HANDLE;
+
+//------------------------------ Helpers ------------------------------
+double PointsToPrice(double points) { return points * _Point; }
+
+int PriceToPoints(double priceDist)
+{
+   if(_Point <= 0.0) return 0;
+   return (int)MathRound(priceDist / _Point);
+}
+
+string EzyJsonEscape(string s)
+{
+   StringReplace(s, "\\", "\\\\");
+   StringReplace(s, "\"", "\\\"");
+   StringReplace(s, "\n", "\\n");
+   StringReplace(s, "\r", "\\r");
+   StringReplace(s, "\t", "\\t");
+   return s;
+}
+
+string EzyUtcIso8601(datetime t)
+{
+   MqlDateTime dt;
+   TimeToStruct(t, dt);
+   return StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ",
+                       dt.year, dt.mon, dt.day, dt.hour, dt.min, dt.sec);
+}
+
+void InitEzyJsonEventLog()
+{
+   g_jsonHandle = INVALID_HANDLE;
+   if(!InpEzyJsonEventLog) return;
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   string filename = InpEzyJsonEventLogPrefix + "_" + _Symbol +
+      StringFormat("_%04d%02d%02d_%02d%02d%02d.jsonl",
+                   dt.year, dt.mon, dt.day, dt.hour, dt.min, dt.sec);
+   g_jsonHandle = FileOpen(filename,
+      FILE_WRITE|FILE_TXT|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+   if(g_jsonHandle == INVALID_HANDLE)
+      Print("EzyMap V5: could not open JSONL event log. Error=",
+            IntegerToString(GetLastError()));
+   else
+      Print("EzyMap V5: JSONL event log -> ", filename);
+}
+
+void WriteEvent(string code, string msg)
+{
+   if(g_jsonHandle == INVALID_HANDLE) return;
+   string line =
+      "{\"ts\":\"" + EzyUtcIso8601(TimeCurrent()) + "\"" +
+      ",\"symbol\":\"" + EzyJsonEscape(_Symbol) + "\"" +
+      ",\"magic\":" + IntegerToString((long)InpMagicNumber) +
+      ",\"code\":\"" + code + "\"" +
+      ",\"msg\":\"" + EzyJsonEscape(msg) + "\"}";
+   FileWrite(g_jsonHandle, line);
+   FileFlush(g_jsonHandle);
+}
+
+void Log(string msg)
+{
+   if(InpPrintExecutionLog)
+      Print("EzyMap V5: ", msg);
+   WriteEvent("INFO", msg);
+}
+
+double ReadIndicatorDouble(int handle, int buffer, int shift, double def=0.0)
+{
+   if(handle == INVALID_HANDLE) return def;
+   double buf[];
+   ArraySetAsSeries(buf, true);
+   if(CopyBuffer(handle, buffer, shift, 1, buf) < 1) return def;
+   return buf[0];
+}
+
+//--------------------------- Cost gates -----------------------------
+bool SpreadGateAllows(string &reason)
+{
+   if(!InpUseSpreadGate) return true;
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol, tick) || tick.ask <= 0 || tick.bid <= 0)
+      return true;  // fail OPEN
+   int spreadPoints = PriceToPoints(tick.ask - tick.bid);
+   if(spreadPoints > InpMaxSpreadPoints)
+   {
+      reason = StringFormat("spread %d pts > %d pts", spreadPoints, InpMaxSpreadPoints);
+      WriteEvent("GUARD_SPREAD", reason);
+      return false;
+   }
+   return true;
+}
+
+// The lattice is only worth building if one step exceeds cost by the
+// required ratio. Returns true when the step clears the gate (or gate off).
+bool CostGateAllows(string &reason)
+{
+   if(!InpUseCostGate) return true;
+   if(g_step <= 0.0) return true;  // fail OPEN
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol, tick) || tick.ask <= 0 || tick.bid <= 0)
+      return true;  // fail OPEN
+   double costPrice = (tick.ask - tick.bid) + PointsToPrice(InpCostSlippagePoints);
+   double ratio = g_step / costPrice;
+   if(ratio < InpMinStepOverCost)
+   {
+      reason = StringFormat("step/cost %.2f < %.2f", ratio, InpMinStepOverCost);
+      WriteEvent("GUARD_COST", reason);
+      return false;
+   }
+   return true;
+}
+
+//--------------------------- Position sizing -------------------------
+double LevelLots()
+{
+   if(InpLotPerLevel > 0.0) return InpLotPerLevel;
+
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double lotStep   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double minLot    = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot    = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   if(tickValue <= 0 || tickSize <= 0 || lotStep <= 0 || g_step <= 0)
+      return minLot;
+
+   double balance   = AccountInfoDouble(ACCOUNT_BALANCE);
+   double riskMoney = balance * InpRiskPctPerLevel / 100.0;
+   double tickDist  = g_step / tickSize;         // one grid step as the risk distance
+   double riskPerLot = tickDist * tickValue;
+   if(riskPerLot <= 0) return minLot;
+
+   double lots = riskMoney / riskPerLot;
+   lots = MathFloor(lots / lotStep) * lotStep;
+   if(lots < minLot) lots = minLot;
+   if(lots > maxLot) lots = maxLot;
+   return NormalizeDouble(lots, 2);
+}
+
+//--------------------------- Inventory -------------------------------
+double SideInventory(int direction)   // +1 long, -1 short, sums open lots
+{
+   double total = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+      double vol = PositionGetDouble(POSITION_VOLUME);
+      if(direction > 0 && PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
+         total += vol;
+      if(direction < 0 && PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL)
+         total += vol;
+   }
+   return total;
+}
+
+int CountPendingOrders()
+{
+   int n = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
+      if((ulong)OrderGetInteger(ORDER_MAGIC) != InpMagicNumber) continue;
+      n++;
+   }
+   return n;
+}
+
+// Cancel every pending order for this magic/symbol.
+void CancelAllPending()
+{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
+      if((ulong)OrderGetInteger(ORDER_MAGIC) != InpMagicNumber) continue;
+      trade.OrderDelete(ticket);
+   }
+}
+
+//--------------------------- Trend filter ----------------------------
+// +1 uptrend (pause shorts), -1 downtrend (pause longs), 0 ranging.
+int TrendDirection()
+{
+   if(!InpUseTrendPause) return 0;
+   double fast = ReadIndicatorDouble(g_fastHandle, 0, 1);
+   double slow = ReadIndicatorDouble(g_slowHandle, 0, 1);
+   if(fast <= 0 || slow <= 0) return 0;
+   if(fast > slow) return 1;
+   if(fast < slow) return -1;
+   return 0;
+}
+
+//--------------------------- Grid build ------------------------------
+// Place (or refresh) the two-sided limit lattice around the current
+// anchor. Each level carries SL and TP exactly one step out.
+void BuildGrid()
+{
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol, tick) || tick.ask <= 0 || tick.bid <= 0)
+      return;
+
+   // Compute anchor + step FIRST — LevelLots() and CostGateAllows() read them.
+   double newAnchor = ReadIndicatorDouble(g_anchorHandle, 0, 1);
+   if(newAnchor <= 0.0)
+      return;
+   if(g_atrPrice <= 0.0)
+      return;
+   double newStep = InpGridStepATRMult * g_atrPrice;
+   if(newStep <= 0.0)
+      return;
+
+   double oldAnchor = g_anchor;
+   g_anchor = newAnchor;
+   g_step   = newStep;
+
+   double lots = LevelLots();
+   if(lots <= 0.0)
+   {
+      Log("grid: zero lots, skipping");
+      return;
+   }
+
+   string reason = "";
+   if(!SpreadGateAllows(reason)) { Log("grid hold: " + reason); return; }
+   if(!CostGateAllows(reason))   { Log("grid hold: " + reason); return; }
+
+   int trend = TrendDirection();
+   g_trendPauseLong  = (trend < 0);
+   g_trendPauseShort = (trend > 0);
+
+   if(trend != 0)
+   {
+      WriteEvent("GUARD_TREND",
+         StringFormat("trend=%s pauseLong=%s pauseShort=%s",
+            (trend > 0 ? "UP" : "DOWN"),
+            g_trendPauseLong ? "y" : "n",
+            g_trendPauseShort ? "y" : "n"));
+   }
+
+   bool anchorMoved = (g_gridBuilt && oldAnchor > 0.0 &&
+                       MathAbs(g_anchor - oldAnchor) > g_step * 0.5);
+   if(anchorMoved)
+   {
+      CancelAllPending();
+      g_gridBuilt = false;
+   }
+
+   if(g_gridBuilt)
+   {
+      // Refill only the slots that are missing (a fill/close removes one).
+      RefillSlots(tick, lots);
+      return;
+   }
+
+   // Fresh build: clear the board, then lay the lattice.
+   CancelAllPending();
+
+   trade.SetExpertMagicNumber(InpMagicNumber);
+
+   double longCap  = InpMaxLongLots  > 0 ? InpMaxLongLots  : lots * InpLevelsPerSide;
+   double shortCap = InpMaxShortLots > 0 ? InpMaxShortLots : lots * InpLevelsPerSide;
+
+   for(int k = 1; k <= InpLevelsPerSide; k++)
+   {
+      double offset = g_step * k;
+
+      // BUY side (below anchor): fills on a dip, TP one step up, SL one step down.
+      if(!g_trendPauseLong && SideInventory(1) + lots <= longCap + 1e-9)
+      {
+         double bp = NormalizeDouble(g_anchor - offset, _Digits);
+         // A buy limit must rest BELOW the market; a level at/above the bid is a
+         // stop, not a limit, and the server rejects it ("Invalid price"). This
+         // happens when a lagging EMA anchor sits above price (e.g. at startup).
+         if(bp < tick.bid)
+            trade.BuyLimit(lots, bp, _Symbol, bp - g_step, bp + g_step,
+                           ORDER_TIME_GTC, 0, "EzyMapV5 GRID B");
+      }
+
+      // SELL side (above anchor): fills on a pop, TP one step down, SL one step up.
+      if(!g_trendPauseShort && SideInventory(-1) + lots <= shortCap + 1e-9)
+      {
+         double sp = NormalizeDouble(g_anchor + offset, _Digits);
+         // A sell limit must rest ABOVE the market; a level at/below the ask is a
+         // stop, not a limit, and the server rejects it ("Invalid price").
+         if(sp > tick.ask)
+            trade.SellLimit(lots, sp, _Symbol, sp + g_step, sp - g_step,
+                            ORDER_TIME_GTC, 0, "EzyMapV5 GRID S");
+      }
+   }
+
+   g_gridBuilt = true;
+   WriteEvent("GRID_PLACE",
+      StringFormat("anchor=%.2f step=%.2f levels=%d lots=%.2f",
+                   g_anchor, g_step, InpLevelsPerSide, lots));
+   Log(StringFormat("GRID anchor=%.2f step=%.2f levels=%d lots=%.2f",
+                    g_anchor, g_step, InpLevelsPerSide, lots));
+}
+
+// Re-place any missing slot (its fill closed the level). Works on the
+// current anchor without a full rebuild.
+void RefillSlots(MqlTick &tick, double lots)
+{
+   if(g_anchor <= 0 || g_step <= 0) return;
+
+   double longCap  = InpMaxLongLots  > 0 ? InpMaxLongLots  : lots * InpLevelsPerSide;
+   double shortCap = InpMaxShortLots > 0 ? InpMaxShortLots : lots * InpLevelsPerSide;
+
+   for(int k = 1; k <= InpLevelsPerSide; k++)
+   {
+      double offset = g_step * k;
+      double bp = NormalizeDouble(g_anchor - offset, _Digits);
+      double sp = NormalizeDouble(g_anchor + offset, _Digits);
+
+      if(!g_trendPauseLong && !OrderExistsAt(bp, ORDER_TYPE_BUY_LIMIT)
+         && SideInventory(1) + lots <= longCap + 1e-9)
+      {
+         if(bp < tick.bid)
+            trade.BuyLimit(lots, bp, _Symbol, bp - g_step, bp + g_step,
+                           ORDER_TIME_GTC, 0, "EzyMapV5 GRID B");
+      }
+
+      if(!g_trendPauseShort && !OrderExistsAt(sp, ORDER_TYPE_SELL_LIMIT)
+         && SideInventory(-1) + lots <= shortCap + 1e-9)
+      {
+         if(sp > tick.ask)
+            trade.SellLimit(lots, sp, _Symbol, sp + g_step, sp - g_step,
+                            ORDER_TIME_GTC, 0, "EzyMapV5 GRID S");
+      }
+   }
+}
+
+bool OrderExistsAt(double price, ENUM_ORDER_TYPE type)
+{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
+      if((ulong)OrderGetInteger(ORDER_MAGIC) != InpMagicNumber) continue;
+      if((ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE) != type) continue;
+      if(MathAbs(OrderGetDouble(ORDER_PRICE_OPEN) - price) < g_step * 0.25)
+         return true;
+   }
+   return false;
+}
+
+// Optional: flatten the losing side when a trend flips against it.
+void FlattenLosingSide(int trend)
+{
+   if(!InpFlattenOnTrend || trend == 0) return;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+      long type = PositionGetInteger(POSITION_TYPE);
+      bool losing = (trend > 0 && type == POSITION_TYPE_SELL) ||
+                    (trend < 0 && type == POSITION_TYPE_BUY);
+      if(losing)
+      {
+         trade.PositionClose(ticket);
+         WriteEvent("GUARD_TREND", "flatten losing side: ticket=" +
+                    IntegerToString((long)ticket));
+      }
+   }
+}
+
+//--------------------------- CSV report ------------------------------
+void InitCSVReport()
+{
+   g_csvHandle = INVALID_HANDLE;
+   if(!InpWriteCSVReport) return;
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   string filename = InpCSVReportPrefix + "_" + _Symbol +
+      StringFormat("_%04d%02d%02d_%02d%02d.csv",
+                   dt.year, dt.mon, dt.day, dt.hour, dt.min);
+   g_csvHandle = FileOpen(filename,
+      FILE_WRITE|FILE_CSV|FILE_ANSI|FILE_COMMON, ',');
+   if(g_csvHandle == INVALID_HANDLE)
+   {
+      Log("REPORT: could not create CSV. Error=" +
+          IntegerToString(GetLastError()));
+      return;
+   }
+   FileWrite(g_csvHandle, "SetupID", "Direction", "Confidence",
+             "EntryLots", "NetProfit", "ProfitCapturePct");
+}
+
+// Append one row per closing deal (TP or SL at a grid slot).
+void WriteCSVRow(string id, string direction, double lots, double net)
+{
+   if(g_csvHandle == INVALID_HANDLE) return;
+   double capture = 0.0;
+   if(net > 0.0 && lots > 0.0)
+      capture = net / (lots * g_step) * 100.0;   // rough capture vs one-step value
+   FileWrite(g_csvHandle, id, direction, 1,
+             DoubleToString(lots, 2),
+             DoubleToString(net, 2),
+             DoubleToString(capture, 1));
+   FileFlush(g_csvHandle);
+}
+
+//--------------------------- Trade events ----------------------------
+// Captured from OnTradeTransaction: record each closing deal + refill.
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result)
+{
+   if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
+
+   ulong dealTicket = trans.deal;
+   if(dealTicket == 0) return;
+   if(HistoryDealSelect(dealTicket))
+   {
+      if((ulong)HistoryDealGetInteger(dealTicket, DEAL_MAGIC) != InpMagicNumber)
+         return;
+      if(HistoryDealGetString(dealTicket, DEAL_SYMBOL) != _Symbol)
+         return;
+
+      ENUM_DEAL_ENTRY entry =
+         (ENUM_DEAL_ENTRY)HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
+
+      if(entry == DEAL_ENTRY_IN)
+      {
+         g_fillSeq++;
+         double vol = HistoryDealGetDouble(dealTicket, DEAL_VOLUME);
+         double price = HistoryDealGetDouble(dealTicket, DEAL_PRICE);
+         long dir = HistoryDealGetInteger(dealTicket, DEAL_TYPE);
+         WriteEvent("GRID_FILL",
+            StringFormat("seq=%d %s %.2f @ %.2f",
+                         g_fillSeq,
+                         (dir == DEAL_TYPE_BUY ? "BUY" : "SELL"),
+                         vol, price));
+      }
+      else if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY ||
+              entry == DEAL_ENTRY_INOUT)
+      {
+         double net = HistoryDealGetDouble(dealTicket, DEAL_PROFIT) +
+                      HistoryDealGetDouble(dealTicket, DEAL_COMMISSION) +
+                      HistoryDealGetDouble(dealTicket, DEAL_SWAP) +
+                      HistoryDealGetDouble(dealTicket, DEAL_FEE);
+         double vol = HistoryDealGetDouble(dealTicket, DEAL_VOLUME);
+         long dir = HistoryDealGetInteger(dealTicket, DEAL_TYPE);
+         string dirText = (dir == DEAL_TYPE_BUY ? "BUY" : "SELL");
+
+         bool isTP = net > 0.0;
+         WriteEvent(isTP ? "GRID_TP" : "CLOSE",
+            StringFormat("%s %.2f net=%.2f", dirText, vol, net));
+         WriteCSVRow(IntegerToString((long)dealTicket), dirText, vol, net);
+      }
+   }
+}
+
+//--------------------------- OnInit / OnDeinit / OnTick ---------------
+int OnInit()
+{
+   trade.SetExpertMagicNumber(InpMagicNumber);
+   trade.SetDeviationInPoints(InpCostSlippagePoints);
+
+   g_anchorHandle = iMA(_Symbol, PERIOD_CURRENT, InpAnchorPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   g_fastHandle   = iMA(_Symbol, PERIOD_CURRENT, InpFastMAPeriod,  0, MODE_EMA, PRICE_CLOSE);
+   g_slowHandle   = iMA(_Symbol, PERIOD_CURRENT, InpSlowMAPeriod,  0, MODE_EMA, PRICE_CLOSE);
+   g_atrHandle    = iATR(_Symbol, PERIOD_CURRENT, InpATRPeriod);
+
+   if(g_anchorHandle == INVALID_HANDLE || g_fastHandle == INVALID_HANDLE ||
+      g_slowHandle == INVALID_HANDLE || g_atrHandle == INVALID_HANDLE)
+   {
+      Print("EzyMap V5: indicator handle creation failed.");
+      return INIT_FAILED;
+   }
+
+   InitEzyJsonEventLog();
+   InitCSVReport();
+
+   string mode = (AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+                 ? "hedging" : "netting";
+   Log("INIT | symbol=" + _Symbol + " | tf=" + EnumToString(PERIOD_CURRENT) +
+       " | mode=" + mode + " | magic=" + IntegerToString((long)InpMagicNumber));
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   Log(StringFormat("DEINIT reason=%d", reason));
+   if(g_jsonHandle != INVALID_HANDLE)
+   {
+      FileFlush(g_jsonHandle);
+      FileClose(g_jsonHandle);
+      g_jsonHandle = INVALID_HANDLE;
+   }
+   if(g_csvHandle != INVALID_HANDLE)
+   {
+      FileFlush(g_csvHandle);
+      FileClose(g_csvHandle);
+      g_csvHandle = INVALID_HANDLE;
+   }
+   if(g_anchorHandle != INVALID_HANDLE) IndicatorRelease(g_anchorHandle);
+   if(g_fastHandle   != INVALID_HANDLE) IndicatorRelease(g_fastHandle);
+   if(g_slowHandle   != INVALID_HANDLE) IndicatorRelease(g_slowHandle);
+   if(g_atrHandle    != INVALID_HANDLE) IndicatorRelease(g_atrHandle);
+}
+
+void OnTick()
+{
+   // update ATR + anchor caches once per bar
+   datetime nowBar = iTime(_Symbol, PERIOD_CURRENT, 0);
+   if(nowBar != g_lastBarTime)
+   {
+      g_lastBarTime = nowBar;
+      g_atrPrice = ReadIndicatorDouble(g_atrHandle, 0, 1);
+
+      // Re-anchor the band when price drifts past the half-range.
+      double price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      if(g_anchor > 0.0 && g_atrPrice > 0.0 &&
+         MathAbs(price - g_anchor) > InpBandHalfRangeATR * g_atrPrice)
+      {
+         g_gridBuilt = false;   // force a fresh lattice at the new anchor
+         WriteEvent("RESET",
+            StringFormat("re-anchor: price=%.2f anchor=%.2f", price, g_anchor));
+      }
+
+      BuildGrid();
+
+      int trend = TrendDirection();
+      FlattenLosingSide(trend);
+   }
+}
+//+------------------------------------------------------------------+
