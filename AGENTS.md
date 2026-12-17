@@ -105,6 +105,17 @@ per-day **37 trades / 0.37 lots / −$0.09** (weekly 185 trades, 1.84 lots,
 −$0.43). Note lots = trades × min-lot until risk-scaled sizing is enabled,
 so "lots/day" is currently a mirror of "trades/day".
 
+**Size-up (fewer trades, bigger lots) is structurally lossy (2026-12-18):**
+Sweeping the trade-shape window (step 0.4–0.5, L20, lot 0.04–0.1) at <500
+trades/day shows a **constant ~$0.20 loss/lot**, every day, independent of
+lot size. Triple-barrier with SL = 1 step means a wider step (needed for
+fewer dense trades) also widens the stop, so spread + stop distance produce
+a fixed per-lot bleed. To hit 20–30 lots/day needs ~2 concurrent lots =
+~$950–1000 of full-notional margin (1 lot = 0.01 BTC ≈ $463); on $500 only
+~5–10 lots/day are margin-feasible. At 0.5-ATR step the 5-day week was
+~473 trades / 23 lots / −$5 / day. The edge is negative and **capital
+cannot fix it** — only a loss filter (wider TP / spread skip) can.
+
 **BTCUSD.sc throughput + margin facts (hard-won, 2026-12-18):**
 - **Fill-rate ceiling ≈ 800 round-trips / ~8.0 lots per day** — measured on
   the busiest day (Mon 2026-12-07) by sweeping step × levels with gates off.
@@ -120,6 +131,26 @@ so "lots/day" is currently a mirror of "trades/day".
   $4.55 notional**, and a $5 (500 USC) account can hold ~**1 concurrent
   position**. The tester's "leverage 100" OVERSTATES live throughput; verify
   live margin before funding.
+
+**Margin-aware sizing added (2026-12-18, cent-native).** `RefreshSizing()`
+sizes every grid level from `OrderCalcMargin()` in *account currency*, so it
+is correct on a cent account (USC) now and a standard account (USD) later
+with zero code change — this is the "read the account, not the dollar value"
+behavior. Inputs: `InpUseMarginSizing`, `InpGridMarginUtilPct` (default 95),
+`InpMaxLotPerLevel`. `InpLotPerLevel=0` spreads free margin evenly across the
+2×N lattice; a named lot is used as-is but the placement still stops at the
+affordable cap (`CanReserveMore`), so over-margin degrades to fewer levels,
+never "not enough money" spam.
+
+**CRITICAL tester-vs-live margin gap (measured 2026-12-18).** The tester
+honors `leverage 100`, so on a $5 run `OrderCalcMargin()` returned
+`1lotMargin=$0.95/lot` (anchor ~47,600); the live symbol is
+`forex without leverage` → **~$460/lot**. The EA therefore sized 0.05/lot
+×50 levels = 5-lot budget in the tester (trades≈618/day, ≈15.8 lots,
+≈−$2.94/day, DD≈60%), but live will read the true margin and degrade to ~1
+min-lot. **The EA code is correct; the tester cannot simulate this symbol's
+margin faithfully.** Never quote tester lots/day as live lots/day for
+BTCUSD.sc until a funded/demo cent account confirms the real `1lotMargin`.
 
 ### `python3 rnd/tools/review_gate.py`
 ```

@@ -25,12 +25,13 @@ SET = r"C:\Program Files\MetaTrader 5\MQL5\Profiles\Tester\EzyMap_V5_100_grid.se
 # Common/Files location where the tester agent writes the EA's CSV (Wine).
 COMMON = pathlib.Path.home() / ".mt5/drive_c/users/jack/AppData/Roaming/MetaQuotes/Terminal/Common/Files"
 
-# Max-fill defaults (step 0.15 / L50 / band 18 ATR), measured 2026-12-18.
+# Margin-aware sizing defaults (cent-native): auto-spread free margin.
+# InpLotPerLevel=0 -> spread affordable margin across the lattice.
 PARAMS = [
     "InpLevelsPerSide=50",
     "InpGridStepATRMult=0.15",
     "InpBandHalfRangeATR=18.0",
-    "InpLotPerLevel=0.01",
+    "InpLotPerLevel=0.0",
     "InpAnchorPeriod=100",
     "InpATRPeriod=14",
     "InpUseTrendPause=false",
@@ -39,6 +40,9 @@ PARAMS = [
     "InpFlattenOnTrend=false",
     "InpMaxLongLots=0.0",
     "InpMaxShortLots=0.0",
+    "InpUseMarginSizing=true",
+    "InpGridMarginUtilPct=95.0",
+    "InpMaxLotPerLevel=0.0",
     "InpUseSpreadGate=false",
     "InpMaxSpreadPoints=5000",
     "InpUseCostGate=false",

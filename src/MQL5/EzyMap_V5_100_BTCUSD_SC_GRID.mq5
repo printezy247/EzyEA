@@ -48,7 +48,7 @@ input group "Grid lattice"
 input int    InpLevelsPerSide          = 50;     // buy/sell limit levels each side
 input double InpGridStepATRMult        = 0.15;   // grid spacing = mult * ATR
 input double InpBandHalfRangeATR       = 18.0;   // band half-width = mult * ATR (re-anchor)
-input double InpLotPerLevel            = 0.01;   // fixed lots/level (0 = risk-scaled)
+input double InpLotPerLevel            = 0.0;    // fixed lots/level (0 = auto: margin-size, else risk-scaled)
 
 input group "Anchor"
 input int    InpAnchorPeriod           = 100;    // slow EMA bars for grid mid
@@ -64,6 +64,11 @@ input group "Risk / inventory"
 input double InpRiskPctPerLevel        = 0.5;    // % of balance risked per level (if lots=0)
 input double InpMaxLongLots            = 0.0;    // cap total long inventory (0 = levels*lot)
 input double InpMaxShortLots           = 0.0;    // cap total short inventory (0 = levels*lot)
+
+input group "Margin-aware sizing (cent safe, currency-agnostic)"
+input bool   InpUseMarginSizing    = true;   // size each level from ACTUAL free margin (OrderCalcMargin)
+input double InpGridMarginUtilPct  = 95.0;   // max % of free margin the whole grid may reserve
+input double InpMaxLotPerLevel     = 0.0;    // hard ceiling per level (0 = symbol max)
 
 input group "Cost gates"
 input bool   InpUseSpreadGate          = false;  // block placing when spread too wide
@@ -91,6 +96,15 @@ double g_atrPrice   = 0.0;
 double g_anchor     = 0.0;   // current grid mid
 double g_step       = 0.0;   // grid step in price
 bool   g_gridBuilt  = false;
+
+// Margin-aware sizing (cent-native): recomputed once per bar in
+// RefreshSizing(). g_levelLots = lot per grid slot; g_maxTotalLots =
+// total reserved-lot budget (open + pending) the account can carry.
+bool   g_marginSizingActive = false;
+double g_levelLots    = 0.0;
+double g_maxTotalLots = 0.0;
+double g_lastLots     = -1.0;   // change-logging only
+double g_lastMaxLots  = -1.0;
 
 datetime g_lastBarTime = 0;
 bool     g_trendPauseLong  = false;  // pause BUY side (downtrend)
@@ -213,10 +227,11 @@ bool CostGateAllows(string &reason)
 }
 
 //--------------------------- Position sizing -------------------------
-double LevelLots()
+// Risk-scaled (tick-value) sizing — legacy path used only when margin
+// sizing is OFF. Depends on a valid SYMBOL_TRADE_TICK_VALUE (which the
+// .sc symbols often return as 0), hence the margin path being default.
+double LevelLotsRiskScaled()
 {
-   if(InpLotPerLevel > 0.0) return InpLotPerLevel;
-
    double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
    double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
    double lotStep   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
@@ -236,6 +251,124 @@ double LevelLots()
    if(lots < minLot) lots = minLot;
    if(lots > maxLot) lots = maxLot;
    return NormalizeDouble(lots, 2);
+}
+
+// Total lot volume currently reserved for this magic/symbol: open
+// positions + resting (pending) limit orders. Pending orders reserve margin
+// too, so they must count against the affordable budget.
+double TotalReservedLots()
+{
+   double t = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+      t += PositionGetDouble(POSITION_VOLUME);
+   }
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
+      if((ulong)OrderGetInteger(ORDER_MAGIC) != InpMagicNumber) continue;
+      t += OrderGetDouble(ORDER_VOLUME_CURRENT);
+   }
+   return t;
+}
+
+// Can we reserve one more slice without exceeding the affordable budget?
+bool CanReserveMore(double lot)
+{
+   if(!g_marginSizingActive) return true;
+   return TotalReservedLots() + lot <= g_maxTotalLots + 1e-9;
+}
+
+// Recompute per-level lot + total budget from the account's ACTUAL free
+// margin every bar. Uses OrderCalcMargin() in the account currency, so
+// sizing is correct on a cent account (USC) now and a standard account
+// (USD) later — no cent/standard margin confusion, no recompile.
+void RefreshSizing()
+{
+   double minLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double maxLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   if(minLot  <= 0) minLot  = 0.01;
+   if(lotStep <= 0) lotStep = 0.01;
+   if(maxLot  <= 0) maxLot  = 100.0;
+
+   if(!InpUseMarginSizing)
+   {
+      // Legacy: fixed lot, else tick-value risk-scaled.
+      g_marginSizingActive = false;
+      g_levelLots = (InpLotPerLevel > 0.0) ? InpLotPerLevel : LevelLotsRiskScaled();
+      g_maxTotalLots = 1.0e9;
+      return;
+   }
+
+   g_marginSizingActive = true;
+
+   double freeMargin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   string acctCur    = AccountInfoString(ACCOUNT_CURRENCY);
+
+   double px = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   MqlTick tk; if(SymbolInfoTick(_Symbol, tk) && tk.ask > 0) px = tk.ask;
+
+   double oneLotMargin = 0.0;
+   bool ok = (px > 0.0) &&
+             OrderCalcMargin(ORDER_TYPE_BUY, _Symbol, 1.0, px, oneLotMargin);
+
+   if(!ok || oneLotMargin <= 0.0 || freeMargin <= 0.0)
+   {
+      // No usable margin figure (empty/zero account, or the calc failed on
+      // an exotic .sc symbol): degrade to a single min-lot slice so the EA
+      // can still open its cheapest position rather than doing nothing.
+      g_levelLots    = minLot;
+      g_maxTotalLots = minLot;
+      Log(StringFormat("SIZE acct=%s freeMargin=%.2f calc=FAIL -> fallback perLevel=%.2f",
+                       acctCur, freeMargin, minLot));
+      return;
+   }
+
+   double util = MathMax(0.0, MathMin(100.0, InpGridMarginUtilPct));
+   double affordableLots = freeMargin * (util / 100.0) / oneLotMargin;
+
+   // Per-level lot: fixed when the user named one (they target a specific
+   // lots/day), otherwise spread the affordable margin evenly across a full
+   // two-sided lattice. Either way g_maxTotalLots is the hard reserve cap,
+   // so a named size that exceeds the account simply degrades to fewer
+   // placed levels instead of spamming "not enough money".
+   double perLevel;
+   if(InpLotPerLevel > 0.0)
+   {
+      perLevel = InpLotPerLevel;
+   }
+   else
+   {
+      int levels = InpLevelsPerSide > 0 ? InpLevelsPerSide : 1;
+      perLevel = affordableLots / (2.0 * levels);
+   }
+   perLevel = MathFloor(perLevel / lotStep) * lotStep;
+   if(perLevel < minLot) perLevel = minLot;
+   double hi = InpMaxLotPerLevel > 0 ? InpMaxLotPerLevel : maxLot;
+   if(perLevel > hi) perLevel = hi;
+   if(perLevel < minLot) perLevel = minLot;
+
+   g_levelLots    = NormalizeDouble(perLevel, 2);
+   g_maxTotalLots = affordableLots;   // hard total budget; placement stops at it
+
+   if(MathAbs(g_levelLots - g_lastLots) > 1e-9 ||
+      MathAbs(g_maxTotalLots - g_lastMaxLots) > 1e-9)
+   {
+      g_lastLots    = g_levelLots;
+      g_lastMaxLots = g_maxTotalLots;
+      Log(StringFormat("SIZE acct=%s freeMargin=%.2f 1lotMargin=%.2f -> perLevel=%.2f totalCap=%.4f lots",
+                       acctCur, freeMargin, oneLotMargin, g_levelLots, g_maxTotalLots));
+   }
+
+   WriteEvent("SIZE", StringFormat("acct=%s freeMargin=%.2f 1lotMargin=%.2f perLevel=%.2f cap=%.4f",
+                 acctCur, freeMargin, oneLotMargin, g_levelLots, g_maxTotalLots));
 }
 
 //--------------------------- Inventory -------------------------------
@@ -306,7 +439,7 @@ void BuildGrid()
    if(!SymbolInfoTick(_Symbol, tick) || tick.ask <= 0 || tick.bid <= 0)
       return;
 
-   // Compute anchor + step FIRST — LevelLots() and CostGateAllows() read them.
+   // Compute anchor + step FIRST — CostGateAllows() reads g_step.
    double newAnchor = ReadIndicatorDouble(g_anchorHandle, 0, 1);
    if(newAnchor <= 0.0)
       return;
@@ -320,7 +453,7 @@ void BuildGrid()
    g_anchor = newAnchor;
    g_step   = newStep;
 
-   double lots = LevelLots();
+   double lots = g_levelLots;
    if(lots <= 0.0)
    {
       Log("grid: zero lots, skipping");
@@ -372,7 +505,8 @@ void BuildGrid()
       double offset = g_step * k;
 
       // BUY side (below anchor): fills on a dip, TP one step up, SL one step down.
-      if(!g_trendPauseLong && SideInventory(1) + lots <= longCap + 1e-9)
+      if(!g_trendPauseLong && SideInventory(1) + lots <= longCap + 1e-9
+         && CanReserveMore(lots))
       {
          double bp = NormalizeDouble(g_anchor - offset, _Digits);
          // A buy limit must rest BELOW the market; a level at/above the bid is a
@@ -384,7 +518,8 @@ void BuildGrid()
       }
 
       // SELL side (above anchor): fills on a pop, TP one step down, SL one step up.
-      if(!g_trendPauseShort && SideInventory(-1) + lots <= shortCap + 1e-9)
+      if(!g_trendPauseShort && SideInventory(-1) + lots <= shortCap + 1e-9
+         && CanReserveMore(lots))
       {
          double sp = NormalizeDouble(g_anchor + offset, _Digits);
          // A sell limit must rest ABOVE the market; a level at/below the ask is a
@@ -419,7 +554,8 @@ void RefillSlots(MqlTick &tick, double lots)
       double sp = NormalizeDouble(g_anchor + offset, _Digits);
 
       if(!g_trendPauseLong && !OrderExistsAt(bp, ORDER_TYPE_BUY_LIMIT)
-         && SideInventory(1) + lots <= longCap + 1e-9)
+         && SideInventory(1) + lots <= longCap + 1e-9
+         && CanReserveMore(lots))
       {
          if(bp < tick.bid)
             trade.BuyLimit(lots, bp, _Symbol, bp - g_step, bp + g_step,
@@ -427,7 +563,8 @@ void RefillSlots(MqlTick &tick, double lots)
       }
 
       if(!g_trendPauseShort && !OrderExistsAt(sp, ORDER_TYPE_SELL_LIMIT)
-         && SideInventory(-1) + lots <= shortCap + 1e-9)
+         && SideInventory(-1) + lots <= shortCap + 1e-9
+         && CanReserveMore(lots))
       {
          if(sp > tick.ask)
             trade.SellLimit(lots, sp, _Symbol, sp + g_step, sp - g_step,
@@ -581,10 +718,15 @@ int OnInit()
    InitEzyJsonEventLog();
    InitCSVReport();
 
+   RefreshSizing();   // size from the account's real margin (cent-native)
+
    string mode = (AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
                  ? "hedging" : "netting";
    Log("INIT | symbol=" + _Symbol + " | tf=" + EnumToString(PERIOD_CURRENT) +
-       " | mode=" + mode + " | magic=" + IntegerToString((long)InpMagicNumber));
+       " | mode=" + mode + " | magic=" + IntegerToString((long)InpMagicNumber) +
+       " | acct=" + AccountInfoString(ACCOUNT_CURRENCY) +
+       " | balance=" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2) +
+       " | freeMargin=" + DoubleToString(AccountInfoDouble(ACCOUNT_MARGIN_FREE), 2));
    return INIT_SUCCEEDED;
 }
 
@@ -617,6 +759,8 @@ void OnTick()
    {
       g_lastBarTime = nowBar;
       g_atrPrice = ReadIndicatorDouble(g_atrHandle, 0, 1);
+
+      RefreshSizing();   // follow live free-margin (balance drift, funded later)
 
       // Re-anchor the band when price drifts past the half-range.
       double price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
