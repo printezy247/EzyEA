@@ -283,6 +283,29 @@ Cost-gate arithmetic check (BTCUSD, digits=2, 120-price stop, 2527-point
 spread, 100-point slippage): cost is 21.67% of the stop against a 25% limit,
 which matches the figure in the input comment block.
 
+## 12. Verified: V5 daily guard fix (2026-12-20)
+
+Root cause: `DailyGuardAllows()` latched `g_dayBreached=true` and flattened,
+but `OnTradeTransaction`'s refill block re-opened every closed position on
+the next tick — so after a breach, fills kept printing all day and DD kept
+growing (12-18 reached 39.8% despite a 10% cap).
+
+Fix (two lines in `src/MQL5/EzyMap_V5_100_BTCUSD_SC_GRID.mq5`):
+1. `DailyGuardAllows()`: set `g_gridBuilt = false` after flattening, so the
+   refill path cannot re-open what it just closed.
+2. `OnTradeTransaction` refill block: gate on `!g_dayBreached` so refills
+   never run on a breached day.
+
+Verification (BTCUSD.sc M5 every tick, $5 start = 500 USC, all 5 days 12-14→12-18):
+- Before fix: trades/day 62-213, net -0.60 to -1.99, DD 12-39.8%; 155 fills
+  continued after the 12-18 04:16 guard trip.
+- After fix: every day hard-caps at exactly -$0.50 (10% of day-start equity),
+  zero fills/closes after the breach. Guard enforced on all 5 days.
+- Compile: MetaEditor via Wine, `0 errors, 0 warnings`.
+- Edge (PF) remains negative (0.0-0.49 across step/sl/trend-pause/cost-gate
+  sweeps); only wider TP/spread-skip can fix it — the EA only supports
+  equal-step TP/SL today.
+
 ## 11. Local compile without CI
 
 **Compile order: local MT5 MetaEditor first, docker fallback.**
