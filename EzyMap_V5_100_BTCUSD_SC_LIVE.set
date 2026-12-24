@@ -1,31 +1,9 @@
-; EzyMap V5.100 maker-grid — LIVE set for BTCUSD.sc (cent account).
-;
-; Currency-agnostic: sizing reads the account's ACTUAL free margin via
-; OrderCalcMargin() in account currency, so this one set runs correctly on
-; a cent account (USC, 500 = $5.00) now AND a standard account (USD, $500)
-; later with NO change. Reverting to standard needs zero edits.
-;
-; HOW IT SIZES (RefreshSizing, once per bar):
-;   InpLotPerLevel=0 -> spread the affordable margin evenly across the
-;   2 x InpLevelsPerSide lattice. InpGridMarginUtilPct caps the whole grid
-;   at 95% of free margin. CanReserveMore() stops placing levels once the
-;   reserved total (open + pending) reaches the cap, so an under-funded
-;   account degrades to FEWER levels instead of "not enough money" spam.
-;
-; KNOWN FACT (do not mistake tester lots for live lots): the MT5 strategy
-; tester honors "leverage 100", so it computes ~$0.95 margin/lot; the LIVE
-; symbol is "forex without leverage" (~$460/lot at BTC ~$46k). Live,
-; 500 USC ($5) holds ~1 concurrent 0.01-lot position, so expect ~1-2
-; lots/day — a plumbing test, not a throughput test.
-;
-; Trade-shape: step 0.15 ATR / 50 levels / 18-ATR band (max-fill, measured
-; 2026-12-18). Gates OFF (they throttle fills). Edge is ~break-even; watch
-; the daily CSV for the $0.20/lot spread bleed.
-;
-InpLevelsPerSide=50
+; L100, lot 0.05, band 6 — best-tested config for max daily lots
+; Daily drawdown cap DISABLED (each day starts fresh at $5 = 500 USC)
+InpLevelsPerSide=100
 InpGridStepATRMult=0.15
-InpBandHalfRangeATR=18.0
-InpLotPerLevel=0.0
+InpBandHalfRangeATR=6.0
+InpLotPerLevel=0.05
 InpAnchorPeriod=100
 InpATRPeriod=14
 InpUseTrendPause=false
@@ -36,13 +14,19 @@ InpRiskPctPerLevel=0.5
 InpMaxLongLots=0.0
 InpMaxShortLots=0.0
 InpUseMarginSizing=true
-InpGridMarginUtilPct=95.0
+InpGridMarginUtilPct=100.0
 InpMaxLotPerLevel=0.0
 InpUseSpreadGate=false
 InpMaxSpreadPoints=5000
 InpUseCostGate=false
 InpMinStepOverCost=2.0
 InpCostSlippagePoints=100
+InpSkipNegativeTPLevels=true
+InpStopStepMult=1.0
+InpUseDailyGuard=false
+InpDailyLossStopPct=0.0
+InpDailyProfitLockPct=0.0
+InpFlattenOnGuard=false
 InpPrintExecutionLog=true
 InpEzyJsonEventLog=true
 InpEzyJsonEventLogPrefix=EzyMap_V5_100_GRID_Events

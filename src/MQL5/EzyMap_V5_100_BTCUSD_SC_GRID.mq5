@@ -45,10 +45,15 @@ CTrade trade;
 // Tighter than 0.15 ATR collapses the grid step inside the spread and
 // degenerates to zero-edge churn (PF 0.0, zero profit, ~19.6 lots of noise).
 input group "Grid lattice"
-input int    InpLevelsPerSide          = 50;     // buy/sell limit levels each side
+input int    InpLevelsPerSide          = 100;    // buy/sell limit levels each side
 input double InpGridStepATRMult        = 0.15;   // grid spacing = mult * ATR
-input double InpBandHalfRangeATR       = 18.0;   // band half-width = mult * ATR (re-anchor)
-input double InpLotPerLevel            = 0.0;    // fixed lots/level (0 = auto: margin-size, else risk-scaled)
+input double InpBandHalfRangeATR       = 6.0;    // band half-width = mult * ATR (re-anchor; tighter = more re-anchors)
+input double InpLotPerLevel            = 0.05;   // fixed lots/level (0 = auto: margin-size, else risk-scaled)
+
+input group "Inventory skew (Avellaneda-Stoikov market making)"
+input bool   InpUseInventorySkew       = true;   // shift anchor toward fair value by net position
+input double InpSkewShiftMult          = 0.5;    // anchor shift in steps per net lot (0 = off)
+input double InpRebalanceThreshold     = 0.0;    // cancel adverse side when |netLots| >= this (0 = off)
 
 input group "Anchor"
 input int    InpAnchorPeriod           = 100;    // slow EMA bars for grid mid
@@ -76,6 +81,14 @@ input int    InpMaxSpreadPoints        = 5000;   // max spread, raw symbol point
 input bool   InpUseCostGate            = false;  // require grid step > 2x round-trip cost
 input double InpMinStepOverCost        = 2.0;    // min step / round-trip-cost ratio
 input int    InpCostSlippagePoints     = 100;    // slippage allowance, raw points
+input bool   InpSkipNegativeTPLevels   = true;   // skip a level whose 1-step TP does not cover round-trip cost
+input double InpStopStepMult           = 1.0;    // SL distance in steps (0 = no SL)
+
+input group "Daily guard (phase 3)"
+input bool   InpUseDailyGuard         = true;    // day-start equity tracking, stop opening on breach
+input double InpDailyLossStopPct      = 10.0;    // stop when equity below day-start - this % (0 = off)
+input double InpDailyProfitLockPct    = 0.0;     // stop when equity above day-start + this % (0 = off)
+input bool   InpFlattenOnGuard        = true;    // close positions + cancel pending on breach
 
 input group "Reporting"
 input bool   InpPrintExecutionLog      = true;
@@ -111,6 +124,13 @@ bool     g_trendPauseLong  = false;  // pause BUY side (downtrend)
 bool     g_trendPauseShort = false;  // pause SELL side (uptrend)
 
 long   g_fillSeq = 0;
+
+double g_netInventoryLots = 0.0;   // current net position (long +, short -) for skew
+
+// Daily guard state (phase 3): day start equity + breach latch.
+datetime g_dayStamp       = 0;
+double   g_dayStartEquity = 0.0;
+bool     g_dayBreached    = false;
 
 int  g_jsonHandle = INVALID_HANDLE;
 int  g_csvHandle  = INVALID_HANDLE;
@@ -372,6 +392,12 @@ void RefreshSizing()
 }
 
 //--------------------------- Inventory -------------------------------
+// Net inventory for THIS magic/symbol: +1 long, -1 short, summed lots.
+double NetInventoryLots()
+{
+   return SideInventory(1) - SideInventory(-1);
+}
+
 double SideInventory(int direction)   // +1 long, -1 short, sums open lots
 {
    double total = 0.0;
@@ -417,6 +443,68 @@ void CancelAllPending()
    }
 }
 
+// Robust BUY_LIMIT submission for real broker execution: retries on
+// requote/invalid price/off quotes instead of silently dropping the level.
+bool SubmitLimitBuy(double lots, double price, double sl, double tp,
+                    string comment)
+{
+   for(int attempt = 1; attempt <= 3; attempt++)
+   {
+      MqlTick tick;
+      if(!SymbolInfoTick(_Symbol, tick) || tick.bid <= 0)
+      {
+         WriteEvent("GUARD_EXEC", "buy limit abort: no tick");
+         return false;
+      }
+      if(price >= tick.bid)   // limit must rest below market
+      {
+         WriteEvent("GUARD_EXEC",
+            StringFormat("buy limit skip: price=%.2f >= bid=%.2f", price, tick.bid));
+         return false;
+      }
+      if(trade.BuyLimit(lots, price, _Symbol, sl, tp, ORDER_TIME_GTC, 0, comment))
+         return true;
+      int err = GetLastError();
+      WriteEvent("GUARD_EXEC",
+         StringFormat("buy limit retry %d/3: price=%.2f err=%d",
+                      attempt, price, err));
+      Sleep(200);   // brief backoff before retry (broker/requote settling)
+   }
+   WriteEvent("GUARD_EXEC", StringFormat("buy limit FAILED after 3 retries: price=%.2f", price));
+   return false;
+}
+
+// Robust SELL_LIMIT submission for real broker execution: retries on
+// requote/invalid price/off quotes instead of silently dropping the level.
+bool SubmitLimitSell(double lots, double price, double sl, double tp,
+                     string comment)
+{
+   for(int attempt = 1; attempt <= 3; attempt++)
+   {
+      MqlTick tick;
+      if(!SymbolInfoTick(_Symbol, tick) || tick.ask <= 0)
+      {
+         WriteEvent("GUARD_EXEC", "sell limit abort: no tick");
+         return false;
+      }
+      if(price <= tick.ask)   // limit must rest above market
+      {
+         WriteEvent("GUARD_EXEC",
+            StringFormat("sell limit skip: price=%.2f <= ask=%.2f", price, tick.ask));
+         return false;
+      }
+      if(trade.SellLimit(lots, price, _Symbol, sl, tp, ORDER_TIME_GTC, 0, comment))
+         return true;
+      int err = GetLastError();
+      WriteEvent("GUARD_EXEC",
+         StringFormat("sell limit retry %d/3: price=%.2f err=%d",
+                      attempt, price, err));
+      Sleep(200);
+   }
+   WriteEvent("GUARD_EXEC", StringFormat("sell limit FAILED after 3 retries: price=%.2f", price));
+   return false;
+}
+
 //--------------------------- Trend filter ----------------------------
 // +1 uptrend (pause shorts), -1 downtrend (pause longs), 0 ranging.
 int TrendDirection()
@@ -448,6 +536,38 @@ void BuildGrid()
    double newStep = InpGridStepATRMult * g_atrPrice;
    if(newStep <= 0.0)
       return;
+
+   // --- HFT / crypto grid refinement: inventory skew (Avellaneda-Stoikov) ---
+   // Shift the anchor toward fair value by net position so the side that
+   // reduces inventory gets tighter quotes (more fills) and the adverse
+   // side gets wider quotes (fewer fills). Re-balances a long-biased grid
+   // to sell into strength, a short-biased grid to buy into weakness.
+   if(InpUseInventorySkew && InpSkewShiftMult > 0.0)
+   {
+      double net = NetInventoryLots();
+      if(MathAbs(net) > 1e-9)
+      {
+         double shift = net * InpSkewShiftMult * newStep;
+         newAnchor += shift;   // long inventory -> anchor up (SELL side closer)
+         g_netInventoryLots = net;
+      }
+      else
+         g_netInventoryLots = 0.0;
+   }
+   else
+      g_netInventoryLots = 0.0;
+
+   if(InpRebalanceThreshold > 0.0 && MathAbs(NetInventoryLots()) >= InpRebalanceThreshold)
+   {
+      // Net position large enough: cancel the adverse side entirely so the
+      // grid works off inventory rather than adding to it.
+      if(NetInventoryLots() > 0.0) g_trendPauseShort = true;  // long-heavy: stop adding shorts
+      else                       g_trendPauseLong  = true;   // short-heavy: stop adding longs
+   }
+   // Phase 1: a step inside the spread is pure churn. Floor it at
+   // spread + slippage so one round trip can actually net positive.
+   if(tick.ask > tick.bid)
+      newStep = MathMax(newStep, (tick.ask - tick.bid) + PointsToPrice(InpCostSlippagePoints));
 
    double oldAnchor = g_anchor;
    g_anchor = newAnchor;
@@ -512,9 +632,9 @@ void BuildGrid()
          // A buy limit must rest BELOW the market; a level at/above the bid is a
          // stop, not a limit, and the server rejects it ("Invalid price"). This
          // happens when a lagging EMA anchor sits above price (e.g. at startup).
-         if(bp < tick.bid)
-            trade.BuyLimit(lots, bp, _Symbol, bp - g_step, bp + g_step,
-                           ORDER_TIME_GTC, 0, "EzyMapV5 GRID B");
+         if(bp < tick.bid && LevelNetsPositive(tick))
+            SubmitLimitBuy(lots, bp, bp - SLOffset(), bp + TPOffset(),
+                          "EzyMapV5 GRID B");
       }
 
       // SELL side (above anchor): fills on a pop, TP one step down, SL one step up.
@@ -524,9 +644,9 @@ void BuildGrid()
          double sp = NormalizeDouble(g_anchor + offset, _Digits);
          // A sell limit must rest ABOVE the market; a level at/below the ask is a
          // stop, not a limit, and the server rejects it ("Invalid price").
-         if(sp > tick.ask)
-            trade.SellLimit(lots, sp, _Symbol, sp + g_step, sp - g_step,
-                            ORDER_TIME_GTC, 0, "EzyMapV5 GRID S");
+         if(sp > tick.ask && LevelNetsPositive(tick))
+            SubmitLimitSell(lots, sp, sp + SLOffset(), sp - TPOffset(),
+                         "EzyMapV5 GRID S");
       }
    }
 
@@ -557,20 +677,38 @@ void RefillSlots(MqlTick &tick, double lots)
          && SideInventory(1) + lots <= longCap + 1e-9
          && CanReserveMore(lots))
       {
-         if(bp < tick.bid)
-            trade.BuyLimit(lots, bp, _Symbol, bp - g_step, bp + g_step,
-                           ORDER_TIME_GTC, 0, "EzyMapV5 GRID B");
+         if(bp < tick.bid && LevelNetsPositive(tick))
+            SubmitLimitBuy(lots, bp, bp - SLOffset(), bp + TPOffset(),
+                          "EzyMapV5 GRID B");
       }
 
       if(!g_trendPauseShort && !OrderExistsAt(sp, ORDER_TYPE_SELL_LIMIT)
          && SideInventory(-1) + lots <= shortCap + 1e-9
          && CanReserveMore(lots))
       {
-         if(sp > tick.ask)
-            trade.SellLimit(lots, sp, _Symbol, sp + g_step, sp - g_step,
-                            ORDER_TIME_GTC, 0, "EzyMapV5 GRID S");
+         if(sp > tick.ask && LevelNetsPositive(tick))
+            SubmitLimitSell(lots, sp, sp + SLOffset(), sp - TPOffset(),
+                         "EzyMapV5 GRID S");
       }
    }
+}
+
+// Phase 1: TP/SL offsets in steps. SL of 0 steps = no stop (pass 0).
+double TPOffset() { return g_step; }
+double SLOffset() { return g_step * MathMax(0.0, InpStopStepMult); }
+
+// Phase 1: a level is worth placing only if its 1-step TP covers the
+// round-trip cost (spread + slippage). Fail OPEN when the tick is bad.
+bool LevelNetsPositive(MqlTick &tick)
+{
+   if(!InpSkipNegativeTPLevels) return true;
+   if(tick.ask <= 0 || tick.bid <= 0) return true;
+   double cost = (tick.ask - tick.bid) + PointsToPrice(InpCostSlippagePoints);
+   bool ok = (TPOffset() - cost > 0.0);
+   if(!ok)
+      WriteEvent("GUARD_TP_NET",
+         StringFormat("skip level: tp=%.2f cost=%.2f", TPOffset(), cost));
+   return ok;
 }
 
 bool OrderExistsAt(double price, ENUM_ORDER_TYPE type)
@@ -693,8 +831,80 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
          WriteEvent(isTP ? "GRID_TP" : "CLOSE",
             StringFormat("%s %.2f net=%.2f", dirText, vol, net));
          WriteCSVRow(IntegerToString((long)dealTicket), dirText, vol, net);
+
+         // Phase 2: refill the freed slot right away instead of waiting
+         // for the next M5 bar, so the lattice stays full between bars.
+         if(!g_dayBreached && g_gridBuilt && g_anchor > 0 && g_step > 0 && g_levelLots > 0)
+         {
+            MqlTick t;
+            if(SymbolInfoTick(_Symbol, t))
+               RefillSlots(t, g_levelLots);
+         }
       }
    }
+}
+
+//--------------------------- Daily guard -----------------------------
+void CloseAllPositions()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+      trade.PositionClose(ticket);
+   }
+}
+
+void ResetDailyGuardIfNewDay()
+{
+   MqlDateTime dt;
+   TimeToStruct(TimeCurrent(), dt);
+   datetime day = StringToTime(StringFormat("%04d.%02d.%02d", dt.year, dt.mon, dt.day));
+   if(day == g_dayStamp) return;
+   g_dayStamp       = day;
+   g_dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   g_dayBreached    = false;
+   WriteEvent("GUARD_DAY",
+      StringFormat("day=%s startEquity=%.2f lossStop=%.1f%% lock=%.1f%%",
+                   TimeToString(day, TIME_DATE), g_dayStartEquity,
+                   InpDailyLossStopPct, InpDailyProfitLockPct));
+}
+
+// true = trading may continue today. On breach (optionally) flattens.
+bool DailyGuardAllows()
+{
+   if(!InpUseDailyGuard) return true;
+   ResetDailyGuardIfNewDay();
+   if(g_dayBreached) return false;
+
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(g_dayStartEquity <= 0.0) return true;
+
+   double lossPct = MathMax(0.0, MathMin(95.0, InpDailyLossStopPct));
+   if(InpDailyLossStopPct > 0.0 && eq <= g_dayStartEquity * (1.0 - lossPct / 100.0))
+   {
+      g_dayBreached = true;
+      WriteEvent("GUARD_DAILY_LOSS",
+         StringFormat("equity=%.2f <= start=%.2f - %.1f%%",
+                      eq, g_dayStartEquity, lossPct));
+      if(InpFlattenOnGuard) { CancelAllPending(); CloseAllPositions(); }
+      g_gridBuilt = false;   // stop refills re-opening what the flatten just closed
+      return false;
+   }
+
+   if(InpDailyProfitLockPct > 0.0 &&
+      eq >= g_dayStartEquity * (1.0 + InpDailyProfitLockPct / 100.0))
+   {
+      g_dayBreached = true;
+      WriteEvent("GUARD_PROFIT_LOCK",
+         StringFormat("equity=%.2f >= start=%.2f + %.1f%%",
+                      eq, g_dayStartEquity, InpDailyProfitLockPct));
+      if(InpFlattenOnGuard) { CancelAllPending(); CloseAllPositions(); }
+      return false;
+   }
+   return true;
 }
 
 //--------------------------- OnInit / OnDeinit / OnTick ---------------
@@ -753,6 +963,9 @@ void OnDeinit(const int reason)
 
 void OnTick()
 {
+   // Phase 3: daily loss cap / profit lock. Blocks opening; latches per day.
+   if(!DailyGuardAllows()) return;
+
    // update ATR + anchor caches once per bar
    datetime nowBar = iTime(_Symbol, PERIOD_CURRENT, 0);
    if(nowBar != g_lastBarTime)
