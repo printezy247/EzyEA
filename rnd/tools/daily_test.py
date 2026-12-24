@@ -6,10 +6,11 @@ that drive maker-grid development: round-trip TRADES per day and LOTS
 traded per day (plus PnL as the quality check).
 
 Usage:
-  MT5_MCP_TOKEN=... python3 daily_test.py 2026-12-07 2026-12-08 ...
+  python3 rnd/tools/daily_test.py 2026-12-07 2026-12-08 ...
+
+The MCP token is found by mt5_mcp.py (MT5_MCP_TOKEN or the private file).
 """
 import sys, os, json, pathlib, time, datetime as dt
-sys.path.insert(0, '/tmp/opencode')
 from mt5_mcp import Client
 
 # Test-account deposit. Default 10000 USD; override with MT5_TEST_DEPOSIT.
@@ -189,8 +190,9 @@ def main():
               f"profit={round(tot_profit,2)}")
         print(f"per-day avg: trades={tot_trades/n:.0f}  "
               f"lots={tot_lots/n:.4f}  profit={tot_profit/n:.2f}")
-        pathlib.Path('/tmp/opencode/daily_baseline.json').write_text(
-            json.dumps(results, indent=1))
+        out = pathlib.Path('/tmp/opencode/daily_baseline.json')
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(results, indent=1))
 
 
 if __name__ == "__main__":

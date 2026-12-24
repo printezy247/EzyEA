@@ -58,6 +58,8 @@ stage, tags, broker/account/server.
 | `server/webhook_receiver.py` | Zero-dep HTTP webhook for MT5 EAs via WebRequest() |
 | `server/webhook_receiver_fastapi.py` | FastAPI/OpenAPI variant (`pip install fastapi uvicorn`) |
 | `tests/self_check.py` | Synthetic-data self-check → PASS |
+| `tools/mt5_mcp.py` | Client for MT5's built-in MCP server (used by `daily_test.py`) |
+| `tests/test_mt5_mcp.py` | Offline check of the MCP client → PASS |
 
 ---
 

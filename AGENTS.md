@@ -87,14 +87,18 @@ EA work should run this instead of asking the user to open MT5.
 
 ### `python3 rnd/tools/daily_test.py` — the V5 grid EA dev standard (daily tests)
 ```
-MT5_MCP_TOKEN=... python3 rnd/tools/daily_test.py 2026-12-07 [2026-12-08 ...]
+python3 rnd/tools/daily_test.py 2026-12-07 [2026-12-08 ...]
 ```
 Runs one **single-day** backtest per date on `BTCUSD.sc` (M5, every tick,
 USD deposit) and reports the throughput KPIs that drive maker-grid
 development: **round-trip TRADES per day** and **LOTS traded per day**,
 plus PnL / PF / win-rate / max-DD as the quality check.
 
-- Requires the MT5 built-in MCP on 127.0.0.1:22346 (see section 11).
+- Requires the MT5 built-in MCP on 127.0.0.1:22346 (MT5 must be open). The
+  client is `rnd/tools/mt5_mcp.py`: it reads `MT5_MCP_TOKEN`, else
+  `~/.config/ezyea/mt5_mcp_token`, and refuses tools that place or change orders.
+  Offline check: `python3 rnd/tests/test_mt5_mcp.py`.
+- The MCP has no compile tool; compile with section 11.
 - The report JSON has no lot field; **lots/day** is read from the EA's own
   per-deal CSV in the tester agent's Common/Files (Wine):
   `~/.mt5/drive_c/users/jack/AppData/Roaming/MetaQuotes/Terminal/Common/Files/`.
